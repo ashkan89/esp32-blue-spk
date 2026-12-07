@@ -26,7 +26,7 @@ class BluetoothA2DPSink;
  *               produces its own analog output, so nothing about this mode
  *               wants the antenna and Wi-Fi gets all of it.
  *
- * Switching is a deliberate act (hold BOOT, or the dashboard) and takes effect
+ * Switching from the BOOT menu or dashboard takes effect
  * through a restart, so every mode begins from a clean radio.
  *
  * On BLE, and why there is none.
@@ -96,6 +96,8 @@ const char *management_mode_name(RadioMode mode);
 
 /// Persists the mode and restarts into it. Does not return.
 void management_switch_mode(RadioMode mode);
+void management_reboot();
+bool management_store_display_brightness(uint8_t level);
 
 // Starts whatever this mode needs. In MANAGEMENT and DFPLAYER that is Wi-Fi
 // provisioning, the HTTP dashboard and the OTA services; in BLUETOOTH it reads
@@ -225,6 +227,8 @@ inline RadioMode management_stored_radio_mode() { return RADIO_MODE_BLUETOOTH; }
 inline RadioMode management_next_mode() { return RADIO_MODE_BLUETOOTH; }
 inline const char *management_mode_name(RadioMode) { return "Bluetooth"; }
 inline void management_switch_mode(RadioMode) {}
+inline void management_reboot() { ESP.restart(); }
+inline bool management_store_display_brightness(uint8_t) { return false; }
 inline void management_begin(BluetoothA2DPSink &) {}
 inline void management_loop() {}
 inline bool management_ap_running() { return false; }

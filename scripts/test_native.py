@@ -14,6 +14,7 @@ for name,sources,flags in [
     ('encoded_history',['tests/encoded_history.cpp'],[]),
     ('text_arabic',[str(arabic),'src/text_arabic.cpp'],[]),
     ('audio_eq',['tests/audio_eq.cpp','src/audio_eq.cpp'],['-DSERIAL_LOG=0','-Itests/host']),
+    ('button_menu',['tests/button_menu.cpp'],[]),
 ]:
     executable=out/(name+('.exe' if os.name=='nt' else ''))
     subprocess.run([sys.executable,'-m','ziglang','c++','-std=c++17','-Isrc',*flags,*sources,'-o',str(executable)],cwd=root,check=True)

@@ -377,6 +377,7 @@ void loadSettings(const char *fallbackName) {
   // ui_set_blank() only writes two variables the render task reads, so this is
   // safe here and saves a second place that has to remember to apply it.
   ui_set_blank((UiBlankMode)settings.oledBlankMode, settings.oledBlankAfterS);
+  ui_set_brightness_level(prefs.getUChar("uiLevel", 1));
 
   settings.powerMode = prefs.getUChar("pwrMode", (uint8_t)POWER_MODE_OFF);
   settings.powerThreshold = prefs.getUChar("pwrPct", 20);
@@ -5053,8 +5054,8 @@ void handleSystem() {
                   " mode; the speaker restarts and this dashboard comes back "
                   "in a few seconds."
             : String("Switching to ") + management_mode_name(target) +
-                  " mode; Wi-Fi and this dashboard go away. Hold BOOT on the "
-                  "speaker to cycle back.";
+                  " mode; Wi-Fi and this dashboard go away. Use Change mode "
+                  "on the speaker to return.";
     sendJson(reply);
     server.client().flush();
     delay(150);
@@ -5268,6 +5269,15 @@ const char *management_mode_name(RadioMode mode) {
     case RADIO_MODE_DFPLAYER: return "DFPlayer";
     default: return "Wi-Fi";
   }
+}
+
+void management_reboot() {
+  ui_show_system_status(UI_STATUS_RESTART, "Restarting", "Please wait", -1, 0);
+  scheduleReboot(700);
+}
+
+bool management_store_display_brightness(uint8_t level) {
+  return prefs.putUChar("uiLevel", level) == sizeof(level);
 }
 
 void management_switch_mode(RadioMode mode) {
@@ -5554,7 +5564,7 @@ void management_begin(BluetoothA2DPSink &a2dp) {
     // Not one Wi-Fi call. Leaving the driver uninitialised is the point: the
     // antenna, the coexistence scheduler and ~50 KB of heap all stay with the
     // Bluetooth stack. main.cpp starts the sink.
-    LOGLN("[mode] Bluetooth mode: Wi-Fi is off. Hold BOOT to switch.");
+    LOGLN("[mode] Bluetooth mode: Wi-Fi is off. Hold BOOT for the menu.");
     return;
   }
 
@@ -5575,7 +5585,7 @@ void management_begin(BluetoothA2DPSink &a2dp) {
     LOGLN("[mode] DFPlayer mode: audio comes from the DFPlayer Mini "
                    "over serial. Both Bluetooth radios are off.");
   } else {
-    LOGLN("[mode] Wi-Fi mode: Bluetooth is off. Hold BOOT to switch.");
+    LOGLN("[mode] Wi-Fi mode: Bluetooth is off. Hold BOOT for the menu.");
   }
 
   /*

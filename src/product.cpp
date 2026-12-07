@@ -57,7 +57,6 @@ uint32_t noiseStopAt;
 std::atomic<uint32_t> testLightUntil{0};
 LedConfig testLightSaved;
 float testPhase;
-std::atomic<bool> favoriteRequested{false};
 bool focusCue, pairRestart;
 uint32_t pairRestartAt;
 float noiseBrown, noisePink, noiseGain;
@@ -307,7 +306,6 @@ bool product_noise_control(const char *action, int value) {
   if (!strcmp(action, "stop") || !strcmp(action, "pause") || !strcmp(action, "toggle")) { product_noise_stop(); return true; }
   return !strcmp(action, "play");
 }
-void product_request_favorite() { favoriteRequested.store(true); }
 bool product_take_focus_cue() { bool cue = focusCue; focusCue = false; return cue; }
 
 void product_dsp(int16_t *pcm, size_t frames) {
@@ -553,7 +551,6 @@ void product_loop() {
   physical_controls_loop();
   uint32_t now = millis();
   if (pairRestart && (int32_t)(now - pairRestartAt) >= 0) management_switch_mode(RADIO_MODE_BLUETOOTH);
-  if (favoriteRequested.exchange(false)) product_next_favorite();
   if (pendingScene >= 0 && now - bootAt > 3000) {
     const int index = pendingScene;
     if (scenes[index].mode != management_radio_mode()) {

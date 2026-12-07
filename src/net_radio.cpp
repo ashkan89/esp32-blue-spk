@@ -1884,6 +1884,7 @@ bool net_radio_toggle() {
     return true;
   }
   if (status.url[0]) {
+    if (df_player_running()) df_player_pause();
     requestPlay(true, status.station, status.url, status.name);
     return true;
   }

@@ -20,7 +20,6 @@ size_t product_noise_render(int16_t *pcm, size_t frames);
 bool product_noise_active();
 void product_noise_stop();
 bool product_noise_control(const char *action, int value);
-void product_request_favorite();
 bool product_take_focus_cue();
 uint32_t product_wake_seconds();
 void product_pairing_window(uint16_t seconds = 120);

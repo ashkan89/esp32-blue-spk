@@ -1335,12 +1335,11 @@ dead module.
 
 #### Switching
 
-**From the speaker:** hold BOOT for three seconds. The panel offers the next
-mode in the cycle — Wi-Fi → Bluetooth → DFPlayer → Wi-Fi — so let go and press
-BOOT once within eight seconds to confirm. Ignore it and it
-goes away; keep holding and you are into the factory-reset countdown instead. On
-a board with no display, a three-second hold released before six seconds
-switches immediately.
+**From the speaker:** hold BOOT and release to open the OLED menu. Tap to reach
+**Change mode**, then hold to select it. Tap to choose Wi-Fi, Bluetooth, or
+DFPlayer, then hold and release to restart in that mode. On a board without an
+OLED, hold for at least three seconds and release before six seconds to cycle
+to the next mode.
 
 **From the dashboard:** **Overview → Radio mode**, which lists all three and
 marks the current one. Switching to *Bluetooth only* takes Wi-Fi and the page
@@ -1883,13 +1882,9 @@ blank is now a thing you can look at rather than guess about: a peak stuck high
 with nothing playing is the analyser, a peak at the floor with the timer stuck at
 zero is not.
 
-Timeouts run from ten seconds to twelve hours. Both modes are suspended while a
-system overlay is up — an update, a restart, the factory-reset countdown — since
-those are the moments somebody is watching the panel, and going dark through one
-is indistinguishable from a crash. Anything wakes it: the BOOT button, a
-dashboard action, the serial console, a Bluetooth connection. With the panel
-dark the first press of BOOT only brings it back and does not also change
-screen, since a screen you never saw is not one you asked for.
+Timeouts run from ten seconds to twelve hours. Both modes are suspended while
+the BOOT menu or a system message is on screen. BOOT wakes the panel and
+performs the matching tap or hold action.
 
 ### Controls
 
@@ -1897,23 +1892,24 @@ The **BOOT button** on the dev board (GPIO0) is the only control, and it needs n
 wiring — it means nothing to the bootloader unless RESET is held at the same
 time.
 
-| Press | Action |
-|-------|--------|
-| short (< 600 ms) | next screen, or confirm a pending mode switch |
-| long (600 ms – 1.5 s) | pin the current screen / release it |
-| hold 1.5 s | brightness: low → mid → high |
-| hold 3 s | offer the next radio mode — release, then press once to confirm |
-| hold 6 s | factory reset countdown — release to cancel |
+| Where | Tap | Hold for at least 600 ms and release |
+|-------|-----|-------------------------------------|
+| Playback screens | Next screen | Open menu |
+| Menu or submenu | Next item | Select |
+| Setting | Change value | Apply or finish |
 
-Keep holding past the mode offer and the panel starts a five-second countdown with a shrinking progress bar. Let go at any point and it says
-*Cancelled* and nothing happens. Hold it to zero and every setting, the
-dashboard password and every Bluetooth bond are wiped, then the speaker
-restarts. On a board built without a display the same hold works with the LED
-strobing instead of a countdown.
+Bluetooth has playback and pairing controls. Wi-Fi has saved radio stations
+and stream controls. DFPlayer has track controls, SD/USB selection, and
+repeat/shuffle. Sound and Display cover volume, EQ, and OLED brightness.
+The RGB ring menu offers power, brightness, effect, and color when the ring is
+enabled in the hardware configuration.
+Use **Back** to leave a submenu or **Exit** to close the menu. The menu also
+closes after 20 seconds without a gesture.
 
-The restart deliberately waits for you to let go of the button: GPIO0 is also
-the download-mode strap, and rebooting while it is held drops the chip into the
-ROM serial bootloader, where it looks bricked.
+All modes include **Change mode**, **Sleep**, **Reboot**, and **Factory reset**.
+Sleep, Reboot, and Factory reset open on **Cancel**. Factory reset clears settings,
+Wi-Fi credentials, and Bluetooth bonds. For a unit without an OLED, hold BOOT
+for eleven seconds for factory reset, then release before it restarts.
 
 Set `PIN_UI_BUTTON` to `-1` in [src/ui_config.h](src/ui_config.h) to disable it.
 
@@ -4368,7 +4364,7 @@ group — most of the pass criteria below are one line of that report.
       DS3231. The BOOT button still does the headless factory reset.
 - [ ] **OLED and RTC together.** Both on 0x3C and 0x68, no interference; `diag`
       → `I2C errors 0` after ten minutes.
-- [ ] **Factory reset**: hold BOOT through the countdown, release. Settings,
+- [ ] **Factory reset**: select Factory reset in the BOOT menu and confirm. Settings,
       Wi-Fi and Bluetooth bonds are gone; the board **runs the firmware**, not
       the ROM bootloader. *(This is the strapping-pin case — if it ever comes
       back silent and unresponsive to the monitor, that is the failure.)*
@@ -4401,7 +4397,7 @@ group — most of the pass criteria below are one line of that report.
 - [ ] Pair a phone, play. Connect chime, then music.
 - [ ] **Rapid start/stop**: play, pause, skip, seek, ten times quickly. No
       crackle, no dropout, no reset.
-- [ ] **Rapid mode switching**: hold BOOT → confirm → repeat through all three
+- [ ] **Rapid mode switching**: use Change mode in the BOOT menu through all three
       modes. Each comes up clean; `diag` → heap min not falling boot on boot.
 - [ ] **Long playback**: at least two hours continuous. Then `diag` → heap free
       and largest block should be within a few hundred bytes of where they were
@@ -4612,8 +4608,8 @@ is deferred until the first broker connection attempt in a network mode. Audio,
 display, lights, physical controls, the local clock, alarms, and battery protection
 continue to work offline.
 
-Repeated failed Bluetooth boots keep the selected mode offline. Hold BOOT to
-switch to Wi-Fi explicitly. The serial boot log reports the reset reason; trial
+Repeated failed Bluetooth boots keep the selected mode offline. Use **Change
+mode** in the BOOT menu to switch to Wi-Fi explicitly. The serial boot log reports the reset reason; trial
 firmware rollback also logs hardware readiness and internal heap totals. The
 bootloader health confirmation still runs offline after flashing a trial image;
 it does not start an updater or use the network.

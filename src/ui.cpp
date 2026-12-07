@@ -2,6 +2,7 @@
 #include "ui.h"
 
 #include <Arduino.h>
+#include <atomic>
 #include <U8g2lib.h>
 #include <Wire.h>
 #include <WiFi.h>
@@ -13,13 +14,13 @@
 #include "management.h"
 #include "audio_probe.h"
 #include "battery.h"
+#include "button_menu.h"
 #include "df_player.h"
 #include "alarm_clock.h"
 #include "net_radio.h"
 #include "player_state.h"
 #include "power.h"
 #include "soft_clock.h"
-#include "status_led.h"
 #include "text_arabic.h"
 #include "ui_assets.h"
 #include "ui_config.h"
@@ -140,6 +141,7 @@ enum UiScreen : uint8_t {
 static UiScreen cur_screen = SCR_CLOCK;
 static uint32_t screen_since;
 static bool carousel_paused = true;
+static bool screen_chosen;
 static uint8_t spectrum_style;  // 0 bars, 1 mirrored, 2 matrix
 
 // Requests from the serial console, which arrives on the Arduino task. They are
@@ -148,6 +150,10 @@ static uint8_t spectrum_style;  // 0 bars, 1 mirrored, 2 matrix
 // the previous frame intact.
 static volatile int8_t req_screen = -1;
 static volatile bool req_next;
+static std::atomic<bool> req_button_next{false};
+static std::atomic<uint32_t> button_at{0};
+static UiMenuView button_menu;
+static portMUX_TYPE button_menu_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // --------------------------------------------------------------- overlays ----
 enum ToastKind : uint8_t {
@@ -213,9 +219,9 @@ static uint32_t prev_track_seq;
 static uint32_t prev_volume_seq;
 
 // --------------------------------------------------------------- brightness --
-static uint8_t bright_level = 1;  // 0 low, 1 mid, 2 high
-static uint8_t bright_override;   // 0 = none, else the exact contrast value
-static uint8_t bright_applied = 0xFF;
+static std::atomic<uint8_t> bright_level{1};  // 0 low, 1 mid, 2 high
+static std::atomic<uint8_t> bright_override{0};  // exact console contrast, if set
+static uint8_t bright_applied;  // zero forces the first contrast write
 
 // ------------------------------------------------------------- transitions ---
 enum TransKind : uint8_t { TRANS_SLIDE = 0, TRANS_WIPE, TRANS_DISSOLVE, TRANS_COUNT };
@@ -224,21 +230,6 @@ static uint8_t prev_fb[FB_BYTES];
 static bool trans_active;
 static uint32_t trans_start;
 static uint8_t trans_kind;
-
-// ------------------------------------------------------------------ button ---
-static bool btn_down;
-static uint32_t btn_since;
-static bool btn_consumed;
-/// Factory reset countdown. btn_reset_shown is the digit currently on screen,
-/// 0xFF when the countdown is not running; btn_reset_request is handed to
-/// loop() exactly once via ui_take_factory_reset_request().
-static uint8_t btn_reset_shown = 0xFF;
-static bool btn_reset_fired;
-static bool btn_mode_offered;
-static volatile bool btn_reset_request;
-/// The radio-mode offer: non-zero while "press again to confirm" is on screen.
-static uint32_t btn_mode_until;
-static volatile bool btn_mode_request;
 
 // ---------------------------------------------------------------- waterfall --
 static uint8_t wf_fb[FB_BYTES];
@@ -310,6 +301,7 @@ enum MqSlot : uint8_t {
   MQ_TOAST_B,
   MQ_SYSTEM_A,
   MQ_SYSTEM_B,
+  MQ_MENU,
   MQ_COUNT,
 };
 
@@ -1076,7 +1068,7 @@ static void draw_pairing(uint32_t now, uint32_t dt) {
 
   } else {
     draw_marquee(MQ_NAME, 32, 21, W - 32,
-                 "Bluetooth off - hold BOOT to switch", dt);
+                 "Hold BOOT for menu", dt);
   }
 
   struct tm t;
@@ -1086,6 +1078,7 @@ static void draw_pairing(uint32_t now, uint32_t dt) {
   snprintf(line, sizeof(line), "%s  %d/%d", clock, t.tm_mday, t.tm_mon + 1);
   u8g2.setFont(FONT_SMALL);
   u8g2.drawUTF8(32, 31, line);
+  draw_right(W, 31, "Hold: menu");
 }
 
 static void draw_saver(uint32_t now) {
@@ -1171,18 +1164,6 @@ static void draw_toast(const PlayerInfo &s, uint32_t dt) {
   draw_marquee(MQ_TOAST_A, 18, 12, W - 24, head, dt);
   u8g2.setFont(FONT_TEXT);
   draw_marquee(MQ_TOAST_B, 7, 26, W - 14, detail, dt);
-}
-
-/// Is an overlay on screen right now? A read with no side effects, unlike the
-/// snapshot below, which also retires an expired one.
-static bool system_overlay_visible(uint32_t now) {
-  bool visible;
-  portENTER_CRITICAL(&system_overlay_mux);
-  visible = system_overlay.active &&
-            (system_overlay.until == 0 ||
-             (int32_t)(now - system_overlay.until) < 0);
-  portEXIT_CRITICAL(&system_overlay_mux);
-  return visible;
 }
 
 static bool system_overlay_snapshot(SystemOverlay *out, uint32_t now) {
@@ -1458,14 +1439,28 @@ static UiScreen pick_screen(const PlayerInfo &info, uint32_t now,
   if (req >= 0) {
     req_screen = -1;
     carousel_paused = true;
+    screen_chosen = true;
     screen_since = now;
     return (UiScreen)req;
   }
 
-  if (deep_idle) return SCR_SAVER;
-  if (!info.connected) return SCR_PAIRING;
+  if (req_button_next.exchange(false)) {
+    screen_chosen = true;
+    carousel_paused = true;
+    screen_since = now;
+    if (cur_screen == SCR_PAIRING || cur_screen == SCR_SAVER) return SCR_CLOCK;
+    if (cur_screen == SCR_INFO && !info.connected) return SCR_PAIRING;
+    return next_eligible(cur_screen, info, now);
+  }
 
-  if (cur_screen == SCR_PAIRING || cur_screen == SCR_SAVER) {
+  if (deep_idle) {
+    screen_chosen = false;
+    return SCR_SAVER;
+  }
+  if (screen_chosen && !req_next) return cur_screen;
+  if (!info.connected && !req_next) return SCR_PAIRING;
+
+  if (!req_next && (cur_screen == SCR_PAIRING || cur_screen == SCR_SAVER)) {
     screen_since = now;
     return screen_eligible(SCR_NOW_PLAYING, info, now) ? SCR_NOW_PLAYING
                                                        : SCR_CLOCK;
@@ -1473,6 +1468,7 @@ static UiScreen pick_screen(const PlayerInfo &info, uint32_t now,
 
   if (req_next) {
     req_next = false;
+    screen_chosen = false;
     carousel_paused = false;
     screen_since = now;
     return next_eligible(cur_screen, info, now);
@@ -1524,138 +1520,10 @@ static void detect_events(const PlayerInfo &info, uint32_t now) {
   }
 }
 
-/*
- * One button, four tiers, longest wins:
- *
- *   < 600 ms          next screen
- *   600 ms - 2.5 s    pin the current screen / release it
- *   2.5 s             brightness step
- *   3 s .. 8 s        factory reset countdown -- release cancels
- *
- * The countdown owns the panel while it runs so there is no way to trigger a
- * reset without watching it happen, and it clears itself on release.
- */
-static void poll_button(uint32_t now) {
-  if (PIN_UI_BUTTON < 0) return;
-  const bool down = digitalRead(PIN_UI_BUTTON) == LOW;
-
-  if (down && !btn_down) {
-    btn_down = true;
-    btn_since = now;
-    btn_consumed = false;
-    btn_reset_shown = 0xFF;
-    btn_reset_fired = false;
-    btn_mode_offered = false;
-    return;
-  }
-
-  if (down && !btn_consumed && now - btn_since >= UI_BTN_HOLD_MS) {
-    // Held: brightness, and stop there so releasing does not also switch screen.
-    btn_consumed = true;
-    bright_level = (uint8_t)((bright_level + 1) % 3);
-    bright_override = 0;
-    note_input(now);
-    return;
-  }
-
-  // Keep holding and the speaker offers to swap which radio is running. The
-  // offer is only made here; it is confirmed by a separate short press below,
-  // so a pocket cannot toggle the mode on its own.
-  if (down && !btn_mode_offered && now - btn_since >= UI_BTN_MODE_MS) {
-    btn_mode_offered = true;
-    btn_mode_until = now + UI_BTN_MODE_CONFIRM_MS;
-    char title[24];
-    snprintf(title, sizeof(title), "%s mode?",
-             management_mode_name(management_next_mode()));
-    ui_show_system_status(UI_STATUS_NETWORK, title, "Let go, then press BOOT",
-                          -1, UI_BTN_MODE_CONFIRM_MS);
-    status_led_blip(2);
-    note_input(now);
-    return;
-  }
-
-  if (down && now - btn_since >= UI_BTN_RESET_ARM_MS) {
-    const uint32_t into = now - btn_since - UI_BTN_RESET_ARM_MS;
-    if (into >= UI_BTN_RESET_COUNT_MS) {
-      if (!btn_reset_fired) {
-        btn_reset_fired = true;
-        btn_reset_request = true;
-        ui_show_system_status(UI_STATUS_RESTART, "Factory reset",
-                              "Release the button", 100, 0);
-      }
-      return;
-    }
-    // One redraw per second rather than per frame, so the digit is readable and
-    // the LED blip marks each tick.
-    const uint8_t left = (uint8_t)((UI_BTN_RESET_COUNT_MS - into + 999) / 1000);
-    if (left != btn_reset_shown) {
-      btn_reset_shown = left;
-      char detail[32];
-      snprintf(detail, sizeof(detail), "Release to cancel  %u", left);
-      ui_show_system_status(UI_STATUS_ERROR, "Factory reset", detail,
-                            (int16_t)(100 - into * 100 / UI_BTN_RESET_COUNT_MS),
-                            0);
-      status_led_blip(1);
-    }
-    note_input(now);
-    return;
-  }
-
-  if (!down && btn_down) {
-    btn_down = false;
-    const uint32_t held = now - btn_since;
-    const bool was_dark = panel_off;
-    note_input(now);
-    // With the panel blanked the first press only brings it back. Anything else
-    // means the screen you asked to see is one you never got to look at.
-    if (was_dark) {
-      btn_reset_shown = 0xFF;
-      return;
-    }
-    if (btn_reset_shown != 0xFF && !btn_reset_fired) {
-      btn_reset_shown = 0xFF;
-      ui_show_system_status(UI_STATUS_SUCCESS, "Factory reset",
-                            "Cancelled", -1, 2000);
-      return;
-    }
-    btn_reset_shown = 0xFF;
-    if (btn_consumed) return;
-
-    // A short press while the offer stands is the confirmation.
-    if (held < UI_BTN_LONG_MS && held > 25 && btn_mode_until &&
-        (int32_t)(now - btn_mode_until) < 0) {
-      btn_mode_until = 0;
-      btn_mode_request = true;
-      ui_show_system_status(UI_STATUS_RESTART, "Switching mode", "Restarting",
-                            -1, 0);
-      return;
-    }
-    btn_mode_until = 0;
-
-    if (held >= UI_BTN_LONG_MS) {
-      carousel_paused = !carousel_paused;
-    } else if (held > 25) {  // anything shorter is contact bounce
-      static uint32_t lastTap;
-      static uint8_t taps;
-      if (now - lastTap > 500) taps = 0;
-      lastTap = now;
-      if (++taps == 3) { product_request_favorite(); taps = 0; }
-      req_next = true;
-    }
-  }
-}
-
 static void apply_brightness(bool dim) {
-  uint8_t want;
-  if (bright_override != 0) {
-    want = bright_override;
-  } else if (dim) {
-    want = UI_BRIGHT_DIM;
-  } else {
-    want = bright_level == 0 ? UI_BRIGHT_LOW
-                             : (bright_level == 1 ? UI_BRIGHT_MID
-                                                  : UI_BRIGHT_HIGH);
-  }
+  uint8_t want = bright_override.load();
+  static const uint8_t levels[] = {UI_BRIGHT_LOW, UI_BRIGHT_MID, UI_BRIGHT_HIGH};
+  if (!want) want = dim ? UI_BRIGHT_DIM : levels[bright_level.load()];
   if (want != bright_applied) {
     bright_applied = want;
     u8g2.setContrast(want);
@@ -1664,6 +1532,7 @@ static void apply_brightness(bool dim) {
 
 static void ui_frame() {
   const uint32_t now = millis();
+  button_menu_sample(now);
   uint32_t dt = now - last_frame_ms;
   if (dt == 0) dt = 1;
   if (dt > 500) dt = 500;
@@ -1699,7 +1568,12 @@ static void ui_frame() {
   const bool audible = heard != 0 && (now - heard) < UI_AUDIO_GRACE_MS;
   if (audible || df_player_active()) last_activity_ms = now;
   detect_events(info, now);
-  poll_button(now);
+  UiMenuView menu;
+  portENTER_CRITICAL(&button_menu_mux);
+  menu = button_menu;
+  portEXIT_CRITICAL(&button_menu_mux);
+  SystemOverlay status;
+  const bool show_status = system_overlay_snapshot(&status, now);
 
   const uint32_t idle = now - last_activity_ms;
   const bool dim = idle > UI_DIM_AFTER_MS;
@@ -1721,7 +1595,8 @@ static void ui_frame() {
   // An update, a restart or the reset countdown suspends it: those are exactly
   // the moments somebody is watching the panel, and going dark through one is
   // indistinguishable from a crash.
-  if (blank && system_overlay_visible(now)) blank = false;
+  const uint32_t pressed = button_at.load();
+  if (menu.title || show_status || (pressed && now - pressed < 3000)) blank = false;
 
   if (blank != panel_off) {
     panel_off = blank;
@@ -1731,6 +1606,23 @@ static void ui_frame() {
     if (!blank) bright_applied = 0;
   }
   if (panel_off) return;
+
+  if (menu.title && !show_status) {
+    trans_active = false;
+    u8g2.clearBuffer();
+    u8g2.setFontMode(1);
+    u8g2.setDrawColor(1);
+    u8g2.setFont(FONT_SMALL);
+    u8g2.drawUTF8(2, 7, menu.title);
+    u8g2.drawHLine(0, 10, W);
+    u8g2.setFont(FONT_TITLE);
+    draw_marquee(MQ_MENU, 2, 22, W - 4, menu.value, dt);
+    u8g2.setFont(FONT_SMALL);
+    u8g2.drawUTF8(2, 31, menu.hint);
+    apply_brightness(false);
+    u8g2.sendBuffer();
+    return;
+  }
 
   const UiScreen want = pick_screen(info, now, deep_idle);
   if (want != cur_screen) {
@@ -1767,8 +1659,7 @@ static void ui_frame() {
   // System operations win while active: losing update progress behind a volume
   // popup would make a deliberate restart look like a crash. Ordinary volume
   // still wins over Bluetooth/track toasts.
-  SystemOverlay status;
-  if (system_overlay_snapshot(&status, now)) {
+  if (show_status) {
     draw_system_overlay(status, dt, now);
   } else if ((int32_t)(popup_until - now) > 0) {
     draw_volume_popup(info);
@@ -1868,8 +1759,7 @@ bool ui_begin() {
   snprintf(version, sizeof(version), "firmware v%s", FW_VERSION);
   u8g2.drawUTF8(26, 24, version);
   u8g2.drawHLine(26, 27, 96);
-  u8g2.setContrast(UI_BRIGHT_MID);
-  bright_applied = UI_BRIGHT_MID;
+  apply_brightness(false);
   u8g2.sendBuffer();
 
   LOGF("[ui] SSD1306 128x32 at 0x%02X, %u kHz, %u fps\n", addr,
@@ -1880,6 +1770,7 @@ bool ui_begin() {
 
 void ui_start() {
   if (!g_present) return;
+  button_menu_begin();
   note_input(millis());
   screen_since = millis();
   // Core 0, priority 1: the Bluetooth controller and the audio path both
@@ -1888,6 +1779,27 @@ void ui_start() {
 }
 
 bool ui_present() { return g_present; }
+
+void ui_set_button_menu(const UiMenuView &view) {
+  portENTER_CRITICAL(&button_menu_mux);
+  button_menu = view;
+  portEXIT_CRITICAL(&button_menu_mux);
+}
+
+void ui_button_activity(uint32_t now) {
+  button_at.store(now);
+  note_input(now);
+  power_note_activity();
+}
+
+void ui_button_next_screen() { req_button_next.store(true); }
+
+uint8_t ui_brightness_level() { return bright_level.load(); }
+
+void ui_set_brightness_level(uint8_t level) {
+  bright_level.store(constrain(level, 0, 2));
+  bright_override.store(0);
+}
 
 void ui_wake() {
   note_input(millis());
@@ -1942,18 +1854,6 @@ void ui_show_system_status(UiSystemStatus kind, const char *title,
   ui_wake();
 }
 
-bool ui_take_mode_switch_request() {
-  if (!btn_mode_request) return false;
-  btn_mode_request = false;
-  return true;
-}
-
-bool ui_take_factory_reset_request() {
-  if (!btn_reset_request) return false;
-  btn_reset_request = false;
-  return true;
-}
-
 bool ui_command(const char *line) {
   if (!g_present) return false;
   int n = 0;
@@ -1981,10 +1881,10 @@ bool ui_command(const char *line) {
     return true;
   }
   if (sscanf(line, "bright %d", &n) == 1) {
-    bright_override = (uint8_t)(n < 0 ? 0 : (n > 255 ? 255 : n));
+    const auto contrast = static_cast<uint8_t>(constrain(n, 0, 255));
+    bright_override.store(contrast);
     ui_wake();
-    LOGF("[ui] contrast %d%s\n", bright_override,
-                  bright_override == 0 ? " (auto)" : "");
+    LOGF("[ui] contrast %d%s\n", contrast, contrast == 0 ? " (auto)" : "");
     return true;
   }
   if (strcmp(line, "ui") == 0) {

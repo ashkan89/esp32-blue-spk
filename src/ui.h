@@ -67,7 +67,7 @@ void ui_wake();
  *                     a dashboard action, a serial command. Playback does not
  *                     hold it open, so the panel goes dark mid-album.
  *
- * A system overlay -- an update, a restart, the factory-reset countdown --
+ * A system overlay, such as an update or a restart,
  * suspends both. Those are the moments somebody is watching the panel for a
  * reason, and blanking through one would look like a crash.
  */
@@ -139,12 +139,15 @@ void ui_show_system_status(UiSystemStatus kind, const char *title,
 /// Returns false if the line was not one of those.
 bool ui_command(const char *line);
 
-/// True once, when the BOOT button offer to change radio mode has been
-/// confirmed with a second press. Polled from loop().
-bool ui_take_mode_switch_request();
+/// Menu snapshot supplied by the loop task. Title and hint are static text.
+struct UiMenuView {
+  const char *title;
+  char value[64];
+  const char *hint;
+};
 
-/// True once, when the BOOT button has been held through the whole factory
-/// reset countdown. Polled from loop(); the caller does the wiping and the
-/// reboot, because GPIO0 is also the download-mode strap and restarting while
-/// it is still held leaves the chip in the serial bootloader.
-bool ui_take_factory_reset_request();
+void ui_set_button_menu(const UiMenuView &view);
+void ui_button_activity(uint32_t now);
+void ui_button_next_screen();
+uint8_t ui_brightness_level();
+void ui_set_brightness_level(uint8_t level);

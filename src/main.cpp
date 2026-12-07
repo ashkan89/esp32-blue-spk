@@ -75,6 +75,7 @@
 #include "heap_guard.h"
 #include "audio_probe.h"
 #include "battery.h"
+#include "button_menu.h"
 #include "df_player.h"
 #include "diagnostics.h"
 #include "dlna.h"
@@ -1153,10 +1154,10 @@ static bool poll_reset_button_headless() {
   return true;
 }
 
-static void service_factory_reset() {
-  if (!ui_take_factory_reset_request() && !poll_reset_button_headless()) return;
+static void service_boot_button() {
+  if (!(ui_present() ? button_menu_tick() : poll_reset_button_headless())) return;
 
-  LOGLN("[reset] BOOT held through the countdown; clearing everything");
+  LOGLN("[reset] Factory reset requested; clearing settings and pairings");
   management_factory_reset();
 
   while (PIN_UI_BUTTON >= 0 && digitalRead(PIN_UI_BUTTON) == LOW) {
@@ -1292,13 +1293,6 @@ static void service_dfplayer() {
                   : d.pcLink ? "the card is mounted on a computer"
                              : "no files were found on the selected source");
   }
-}
-
-/// Acts on a mode switch the BOOT button asked for. management_switch_mode()
-/// persists the choice and restarts, so this never returns when it fires.
-static void service_mode_switch() {
-  if (!ui_take_mode_switch_request()) return;
-  management_switch_mode(management_next_mode());
 }
 
 /*
@@ -1675,8 +1669,7 @@ void loop() {
   // A2DP, I2S and the display all run in their own FreeRTOS tasks. What is left
   // here is the status LED, the melodies a callback queued, the serial log and
   // the console.
-  service_factory_reset();
-  service_mode_switch();
+  service_boot_button();
   service_bluetooth_start();
   service_bluetooth_identity();
   service_dfplayer();
