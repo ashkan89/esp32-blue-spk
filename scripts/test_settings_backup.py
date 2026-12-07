@@ -99,7 +99,10 @@ CLOCK_KEYS = {pair for pair in EXTERNAL_KEYS if pair[0] == "clk"}
 # The functions that put a setting into NVS. Anything writing a prefs key from
 # outside these is, by definition, storing something the backup does not know
 # about -- which is what the EXCLUDED list below is for.
-SAVE_FUNCTIONS = ("saveSettings", "saveLedSettings", "saveAudioSettings")
+SAVE_FUNCTIONS = (
+    "saveSettings", "saveLedSettings", "saveAudioSettings",
+    "management_store_display_brightness",
+)
 
 # Every NVS key this firmware stores, and where a backup file carries it.
 #
@@ -146,6 +149,7 @@ NVS_HOME = {
 
     "uiBlank": ("oled", "blankMode"),
     "uiBlankS": ("oled", "blankAfterSeconds"),
+    "uiLevel": ("oled", "brightnessLevel"),
 
     "pwrMode": ("pwr", "mode"),
     "pwrPct": ("pwr", "threshold"),
@@ -186,22 +190,20 @@ SECRET_KEYS = {
 
 
 def function_body(source, name):
-    """The text of one free function, from its signature to the next one.
+    """The text of a free function through its unindented closing brace.
 
     Matches a parameter list as well as an empty one: loadSettings() takes a
     fallback name, and the boot-load check needs its body.
     """
     # The DEFINITION, not a forward declaration: the signature has to end in
-    # "{" on the same line. Matching "^void name(" alone finds a prototype
+    # "{" on the same line. Matching the signature alone finds a prototype
     # first and returns an empty body, which reads as "this function writes
     # nothing" and quietly passes every check in this file.
-    match = re.search(r"^void %s\([^;\n]*\)\s*\{" % re.escape(name),
-                      source, re.M)
+    match = re.search(r"^(?:void|bool) %s\([^;\n]*\)\s*\{.*?^\}" % re.escape(name),
+                      source, re.M | re.S)
     if match is None:
         raise ValueError("no free function named %s" % name)
-    start = match.start()
-    end = source.index("\nvoid ", start + 10)
-    return source[start:end]
+    return match.group()
 
 
 def keys_assigned(text):

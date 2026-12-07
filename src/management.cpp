@@ -103,8 +103,9 @@ struct Settings {
   uint8_t batteryLow;
   uint8_t batteryCritical;
 
-  // Panel blanking. A UiBlankMode and how long it waits; see ui.h for what the
+  // Saved panel contrast and blanking. See ui.h for what the
   // two timed modes each count as a reason to stay on.
+  uint8_t oledBrightnessLevel;
   uint8_t oledBlankMode;
   uint16_t oledBlankAfterS;
 
@@ -365,6 +366,7 @@ void loadSettings(const char *fallbackName) {
   settings.batteryLow = prefs.getUChar("batLow", BATTERY_LOW_PCT_DEFAULT);
   settings.batteryCritical = prefs.getUChar("batCrit", BATTERY_CRITICAL_PCT_DEFAULT);
 
+  settings.oledBrightnessLevel = min(prefs.getUChar("uiLevel", 1), (uint8_t)2);
   settings.oledBlankMode = prefs.getUChar("uiBlank", UI_BLANK_MODE_DEFAULT);
   settings.oledBlankAfterS = prefs.getUShort("uiBlankS", UI_BLANK_AFTER_S_DEFAULT);
   if (settings.oledBlankMode > (uint8_t)UI_BLANK_ALWAYS) {
@@ -377,7 +379,7 @@ void loadSettings(const char *fallbackName) {
   // ui_set_blank() only writes two variables the render task reads, so this is
   // safe here and saves a second place that has to remember to apply it.
   ui_set_blank((UiBlankMode)settings.oledBlankMode, settings.oledBlankAfterS);
-  ui_set_brightness_level(prefs.getUChar("uiLevel", 1));
+  ui_set_brightness_level(settings.oledBrightnessLevel);
 
   settings.powerMode = prefs.getUChar("pwrMode", (uint8_t)POWER_MODE_OFF);
   settings.powerThreshold = prefs.getUChar("pwrPct", 20);
@@ -514,6 +516,7 @@ void saveSettings() {
 
   prefs.putUChar("uiBlank", settings.oledBlankMode);
   prefs.putUShort("uiBlankS", settings.oledBlankAfterS);
+  management_store_display_brightness(settings.oledBrightnessLevel);
 
   prefs.putUChar("pwrMode", settings.powerMode);
   prefs.putUChar("pwrPct", settings.powerThreshold);
@@ -3104,6 +3107,7 @@ void handleSettingsBackup() {
   bat["critical"] = settings.batteryCritical;
 
   JsonObject oled = s["display"].to<JsonObject>();
+  oled["brightnessLevel"] = settings.oledBrightnessLevel;
   oled["blankMode"] = settings.oledBlankMode;
   oled["blankAfterSeconds"] = settings.oledBlankAfterS;
 
@@ -3487,6 +3491,10 @@ void handleSettingsRestore() {
 
   JsonObjectConst oled = s["display"].as<JsonObjectConst>();
   if (!oled.isNull()) {
+    if (oled["brightnessLevel"].is<int>()) {
+      settings.oledBrightnessLevel =
+          (uint8_t)constrain(oled["brightnessLevel"].as<int>(), 0, 2);
+    }
     if (!oled["blankMode"].isNull()) {
       settings.oledBlankMode = (uint8_t)constrain(oled["blankMode"].as<int>(), 0,
                                                   (int)UI_BLANK_ALWAYS);
@@ -5277,7 +5285,10 @@ void management_reboot() {
 }
 
 bool management_store_display_brightness(uint8_t level) {
-  return prefs.putUChar("uiLevel", level) == sizeof(level);
+  level = min(level, (uint8_t)2);
+  if (prefs.putUChar("uiLevel", level) != sizeof(level)) return false;
+  settings.oledBrightnessLevel = level;
+  return true;
 }
 
 void management_switch_mode(RadioMode mode) {
