@@ -530,7 +530,7 @@ void audio_probe_frame(AudioVis *out, uint16_t min_interval_ms) {
   }
 
   /*
-   * Bounded, like ps_snapshot(). The window a writer holds the sequence open
+   * Bounded retry. The window a writer holds the sequence open
    * for is one memcpy of an AudioVis, so a reader that has lost eight times
    * running is not racing a publisher any more -- it is spinning against
    * something that stopped mid-write, and at that point spinning forever on a

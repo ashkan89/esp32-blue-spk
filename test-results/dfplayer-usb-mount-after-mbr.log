@@ -1,0 +1,242 @@
+[df] TX 48 0000 ack=0
+[df] RX 48 0036
+[df] TX 47 0000 ack=0
+[df] RX 47 0000
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[df] TX 46 0000 ack=0
+[df] RX 46 0006
+[df] TX 43 0000 ack=0
+[df] RX 43 001E
+[df] TX 44 0000 ack=0
+[df] RX 44 0000
+[df] TX 48 0000 ack=0
+[df] RX 48 0036
+[df] TX 47 0000 ack=0
+[df] RX 47 0000
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[df] TX 4C 0000 ack=0
+[df] RX 4C 0001
+TEST: df vol 6
+[df] volume 6/30
+[df] TX 06 0006 ack=1
+[df] RX 41 0000
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+TEST: df source usb
+[df] source USB drive
+[df] TX 09 0001 ack=1
+[df] RX 41 0000
+[df] TX 46 0000 ack=0
+[df] RX 46 0006
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+[df] TX 44 0000 ack=0
+[df] RX 44 0000
+[df] TX 48 0000 ack=0
+[df] RX 48 0036
+[df] TX 47 0000 ack=0
+[df] RX 47 0000
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[df] TX 47 0000 ack=0
+[df] RX 47 0000
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[mode] DFPlayer mode is stable
+[df] TX 4B 0000 ack=0
+[df] RX 4B 0000
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+[df] TX 47 0000 ack=0
+[df] RX 47 0000
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+TEST: df raw 47
+[df] TX 47 0000 ack=0
+[df] RX 47 0000
+[df] TX 4B 0000 ack=0
+[df] RX 4B 0000
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+TEST: df folder 1 1
+[df] folder 1 track 1
+[df] TX 0F 0101 ack=1
+[df] RX 41 0000
+[df] TX 47 0000 ack=0
+[df] RX 47 0000
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] TX 4B 0000 ack=0
+[df] RX 3B 0001
+[df] RX 40 007E
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 40 0001
+[df] TX 43 0000 ack=0
+[df] RX 3A 0001
+[df] TX 46 0000 ack=0
+[df] RX 43 0006
+[df] RX 46 0006
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+[df] TX 44 0000 ack=0
+[df] RX 44 0000
+[df] TX 48 0000 ack=0
+[df] RX 48 0036
+[df] TX 47 0000 ack=0
+[df] RX 47 0000
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[df] TX 47 0000 ack=0
+[df] RX 47 0000
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[df] TX 4B 0000 ack=0
+[df] RX 4B 0000
+TEST: df raw 4b
+[df] TX 4B 0000 ack=0
+[df] RX 4B 0000
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+TEST: df pause
+[df] pause
+
+[df] TX 0E 0000 ack=1
+[df] RX 41 0000
+[df] TX 47 0000 ack=0
+[df] RX 47 0000
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+[df] TX 42 0000 ack=0
+[df] RX 42 0200
+TEST: df play
+[df] play
+
+[df] TX 0D 0000 ack=1
+[df] RX 41 0000
+[df] TX 4B 0000 ack=0
+[df] RX 4B 0000
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0100
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+TEST: df stop
+[df] stop
+
+[df] TX 16 0000 ack=1
+[df] RX 41 0000
+[df] TX 47 0000 ack=0
+[df] RX 47 00E4
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0100
+[df] TX 42 0000 ack=0
+[df] RX 42 0100
+TEST: df vol 30
+[df] volume 30/30
+[df] TX 06 001E ack=1
+[df] RX 41 0000
+[df] TX 4B 0000 ack=0
+[df] RX 4B 0000
+TEST: df raw 43
+[df] TX 43 0000 ack=0
+[df] RX 43 001E
+[df] TX 43 0000 ack=0
+[df] RX 43 001E
+TEST: df
+[df] online | stopped | source USB drive | track 0/228 | vol 30/30 | eq normal | loop off | busy no | media sd usb | fw 6
+
+[df] TX 42 0000 ack=0
+[df] RX 42 0100
+TEST: diag
+
+
+=============================== diagnostics ===============================
+
+firmware      esp32-blue-spk v4.2.6-dfplayer, built Oct 19 2026 14:48:12
+target        esp32_wroom_32d_16mb (ESP32-WROOM-32D)
+compiled with radio yes, dlna yes, ble-control no
+chip          ESP32 rev 100, 2 cores, 240 MHz
+flash         16 MB configured, 16 MB on the chip @ 40 MHz
+mac           E8:DB:84:3E:4F:18
+reset reason  power on
+uptime        0d 00h 00m 43s
+
+clock         2026-10-19 15:08:43, source ntp, utc+210 min
+--- memory --------------------------------------------------------------
+
+  heap free    90004 bytes
+  heap min     20312 bytes  (lowest this boot)
+  largest blk  55284 bytes  (61% of free -- fragmentation)
+  internal 8b  86992 bytes free, 55284 largest
+  DMA-capable  86992 bytes free  (I2S descriptors live here)
+  psram       none (this target has no external SPI RAM)
+--- task stacks (smallest free ever) -------------------------------------
+
+  loopTask    7720 bytes never used
+  ui          2164 bytes never used
+  leds        3008 bytes never used
+  dfplayer    2168 bytes never used
+  tasks       16 running
+--- peripherals detected at boot ----------------------------------------
+
+  OLED        found (SDA 21, SCL 22, 400 kHz)
+  DS3231 RTC  present, running
+  WS2812 ring driving (7 px on GPIO18, cap 200/255)
+  battery     reading
+              3.934 V pack, 3.934 V/cell, 92%, discharging, pin 2035 mV
+              divider 2.00, trim 0.9677, charger pins not wired (charging unknown)
+  DFPlayer    online
+              frames sent 76, good 78, bad 0, errors 2, offline 1
+              source USB drive, track 0/228, media sd usb
+  DLNA        disabled, not running on port 49494
+  I2C errors  0 (DS3231 transactions that did not complete)
+--- radio and audio -----------------------------------------------------
+
+  mode        DFPlayer
+  wifi        FalconDSL, 192.168.68.50, rssi -59 dBm, ch 5
+  setup ap    down
+  connected   yes -- SD card
+  audio peak  -78.0 dBFS (silence floor is -78; above -70 counts as playing)
+  last heard  38597 ms ago
+  i2s         44100 Hz, 16-bit stereo on BCLK 26 / LRCK 25 / DOUT 23
+--- power ---------------------------------------------------------------
+
+  saving      no -- On battery at 92%, above the 20% threshold.
+  standby     available on BOOT, idle for 0 s
+  status led  GPIO2 pattern, mode timed (60 s), muted no, resting no
+--- partitions ----------------------------------------------------------
+
+  nvs       type 1.2   0x009000       20 KB
+  otadata   type 1.0   0x00E000        8 KB
+  app0      type 0.16  0x010000     6400 KB  <-- running
+  app1      type 0.17  0x650000     6400 KB
+  spiffs    type 1.130  0xC90000     3456 KB
+  coredump  type 1.3   0xFF0000       64 KB
+[df] TX 4B 0000 ack=0
+[df] RX 4B 0000
+[df] TX 43 0000 ack=0
+[df] RX 43 001E
+  app image   3002 KB of 6400 KB in app0 (46% used)
+==========================================================================
+

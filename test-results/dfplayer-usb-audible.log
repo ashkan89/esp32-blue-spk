@@ -1,0 +1,92 @@
+[df] TX 42 0000 ack=0
+[df] RX 42 0100
+TEST: df vol 6
+[df] volume 6/30
+[df] TX 06 0006 ack=1
+[df] RX 41 0000
+[df] TX 4B 0000 ack=0
+[df] RX 4B 0000
+TEST: df folder 1 1
+[df] folder 1 track 1
+[df] TX 0F 0101 ack=1
+[df] RX 41 0000
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0100
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0100
+[df] TX 42 0000 ack=0
+[df] RX 42 0100
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0100
+[df] TX 4B 0000 ack=0
+[df] RX 4B 0000
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0100
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+[df] USB drive 228 files - Folder 1 track 228
+TEST: df raw 4b
+[df] TX 4B 0000 ack=0
+[df] RX 4B 00E4
+[df] TX 42 0000 ack=0
+[df] RX 42 0101
+TEST: df pause
+[df] pause
+
+[df] TX 0E 0000 ack=1
+[df] RX 41 0000
+[df] TX 4B 0000 ack=0
+[df] RX 4B 00E4
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0101
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+TEST: df play
+[df] play
+
+[df] TX 0D 0000 ack=1
+[df] RX 41 0000
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0101
+[df] TX 42 0000 ack=0
+[df] RX 42 0101
+TEST: df stop
+[df] stop
+
+[df] TX 16 0000 ack=1
+[df] RX 41 0000
+[df] TX 4B 0000 ack=0
+[df] RX 4B 00E4
+[df] USB drive 228 files - Nothing playing
+TEST: df raw 42
+[df] TX 42 0000 ack=0
+[df] RX 42 0102
+[df] USB drive 228 files - Folder 1 track 228
+[df] TX 43 0000 ack=0
+[df] RX 43 0006
+TEST: df vol 30
+[df] volume 30/30
+[df] TX 06 001E ack=1
+[df] RX 41 0000
+[df] TX 42 0000 ack=0
+[df] RX 42 0102
+TEST: df raw 43
+[df] TX 43 0000 ack=0
+[df] RX 43 001E
+[df] TX 4B 0000 ack=0
+[df] RX 4B 00E4
+TEST: df
+[df] online | playing | source USB drive | track 228/228 | folder 1 | vol 30/30 | eq normal | loop off | busy yes | media sd usb | fw 6
+[df] last error: 0x007E: Module reported an error
+
+[df] TX 43 0000 ack=0
+[df] RX 43 001E
+[df] USB drive 228 files - Nothing playing

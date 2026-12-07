@@ -1,31 +1,7 @@
 /*
- * player_state.h -- the one shared picture of "what is going on", written by
- * whichever task owns the audio this boot and read by the UI task.
- *
- * The problem this solves: AVRCP metadata, volume changes and connection events
- * all arrive on the Bluetooth task, in line with the audio path. The UI task
- * wants a consistent snapshot of all of it, 30 times a second. A mutex would
- * work but would put the audio task at the mercy of the display, and the README
- * is emphatic about not blocking in there.
- *
- * So this is a seqlock. The writer bumps a counter to an odd value, writes, and
- * bumps it to even. The reader notes the counter, copies the struct, and checks
- * the counter again: if it moved, the copy might be a mix of two versions, so it
- * retries. The writer never waits for anything -- which is the whole point.
- *
- * Single writer only. Every ps_set_* below must be called from one task and one
- * task only. Which task that is depends on the radio mode, and the modes are
- * mutually exclusive so the two never overlap:
- *
- *   Bluetooth                the Bluetooth task, in line with the audio path.
- *   DFPlayer                 the Arduino loop task, via df_player_loop(). The
- *                            driver task owns the serial link and keeps its own
- *                            status behind a mutex; loop() copies it in here.
- *   Internet radio           the Arduino loop task, via net_radio_loop(). Same
- *                            arrangement as the DFPlayer: the decoder task
- *                            keeps its own status behind a mutex and loop()
- *                            copies it across, so nothing on the audio path
- *                            ever touches this seqlock.
+ * Shared playback state. Bluetooth callbacks and local controls can publish
+ * concurrently, so a short critical section protects updates and snapshots.
+ * The UI draws from its copy after releasing the lock.
  */
 
 #pragma once
@@ -111,15 +87,14 @@ void ps_set_source(PsSource source);
 /// The local device name, for the pairing screen. Never changes after init.
 const char *ps_device_name();
 
-/// Copies a consistent snapshot. Always succeeds (it retries on collision, and
-/// a colliding writer only ever holds the sequence for a few microseconds).
+/// Copies a consistent snapshot into caller-owned memory.
 void ps_snapshot(PlayerInfo *out);
 
 /// Playback position right now, interpolated from the last notification while
 /// the track is playing. Clamped to track_ms when the length is known.
 uint32_t ps_position_ms(const PlayerInfo &s, uint32_t now_ms);
 
-// --- writers, Bluetooth task only -----------------------------------------
+// --- writers --------------------------------------------------------------
 void ps_set_connection(bool connected, const esp_bd_addr_t addr);
 
 /// Whether the Bluetooth stack is up at all. Written from setup()/loop().

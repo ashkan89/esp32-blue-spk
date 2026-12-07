@@ -7,23 +7,11 @@
 #include "ui_config.h"
 
 static PlayerInfo g_info;
-static volatile uint32_t g_seq;  // even = stable, odd = write in progress
+static portMUX_TYPE g_lock = portMUX_INITIALIZER_UNLOCKED;
 static char g_device_name[PS_NAME_MAX];
 
-// A write is bracketed by two increments with full barriers around the payload,
-// so a reader that sees the same even sequence twice knows nothing moved in
-// between. See the header for why this is not a mutex.
-static inline void begin_write() {
-  // Read-modify-write spelled out: ++ on a volatile is deprecated in C++20
-  // because its ordering is unspecified, and here the ordering is the point.
-  g_seq = g_seq + 1;
-  __sync_synchronize();
-}
-
-static inline void end_write() {
-  __sync_synchronize();
-  g_seq = g_seq + 1;
-}
+static inline void begin_write() { portENTER_CRITICAL(&g_lock); }
+static inline void end_write() { portEXIT_CRITICAL(&g_lock); }
 
 /*
  * Copies AVRCP text into a fixed field, made safe for the display.
@@ -142,20 +130,9 @@ void ps_set_source(PsSource source) {
 }
 
 void ps_snapshot(PlayerInfo *out) {
-  // Bounded retry: a torn read only happens if a write lands in the middle of
-  // the memcpy, and a write holds the sequence for microseconds. The bound is
-  // there so this can never spin forever if something upstream misbehaves.
-  for (int attempt = 0; attempt < 8; attempt++) {
-    uint32_t s1 = g_seq;
-    if (s1 & 1) continue;  // write in progress
-    __sync_synchronize();
-    memcpy(out, &g_info, sizeof(PlayerInfo));
-    __sync_synchronize();
-    if (g_seq == s1) return;
-  }
-  // Gave up racing. A slightly mixed snapshot is a cosmetic problem for one
-  // frame, so return what we have rather than leaving the caller with nothing.
+  portENTER_CRITICAL(&g_lock);
   memcpy(out, &g_info, sizeof(PlayerInfo));
+  portEXIT_CRITICAL(&g_lock);
 }
 
 uint32_t ps_position_ms(const PlayerInfo &s, uint32_t now_ms) {
@@ -278,10 +255,11 @@ void ps_set_playback(PsPlayback state) {
 }
 
 void ps_set_volume(uint8_t vol) {
-  if (vol == g_info.volume) return;
   begin_write();
-  g_info.volume = vol;
-  g_info.volume_seq++;
+  if (vol != g_info.volume) {
+    g_info.volume = vol;
+    g_info.volume_seq++;
+  }
   end_write();
 }
 
@@ -310,14 +288,15 @@ void ps_new_track() {
 }
 
 void ps_set_metadata(uint8_t attr_id, const uint8_t *text) {
+  if (!text) return;
   const char *s = (const char *)text;
 
   switch (attr_id) {
     case ESP_AVRC_MD_ATTR_TITLE: {
       char clean[PS_TITLE_MAX];
       copy_sanitised(clean, sizeof(clean), s);
-      const bool changed = strcmp(clean, g_info.title) != 0;
       begin_write();
+      const bool changed = strcmp(clean, g_info.title) != 0;
       memcpy(g_info.title, clean, sizeof(clean));
       // The title is the one field every player sends, so it is the most
       // reliable "this is a different song now" signal available.
@@ -340,22 +319,28 @@ void ps_set_metadata(uint8_t attr_id, const uint8_t *text) {
       copy_sanitised(g_info.genre, sizeof(g_info.genre), s);
       end_write();
       break;
-    case ESP_AVRC_MD_ATTR_TRACK_NUM:
+    case ESP_AVRC_MD_ATTR_TRACK_NUM: {
+      const uint16_t track_num = static_cast<uint16_t>(atoi(s));
       begin_write();
-      g_info.track_num = (uint16_t)atoi(s);
+      g_info.track_num = track_num;
       end_write();
       break;
-    case ESP_AVRC_MD_ATTR_NUM_TRACKS:
+    }
+    case ESP_AVRC_MD_ATTR_NUM_TRACKS: {
+      const uint16_t track_count = static_cast<uint16_t>(atoi(s));
       begin_write();
-      g_info.track_count = (uint16_t)atoi(s);
+      g_info.track_count = track_count;
       end_write();
       break;
-    case ESP_AVRC_MD_ATTR_PLAYING_TIME:
+    }
+    case ESP_AVRC_MD_ATTR_PLAYING_TIME: {
       // AVRCP sends the track length as milliseconds in an ASCII string.
+      const uint32_t track_ms = static_cast<uint32_t>(strtoul(s, nullptr, 10));
       begin_write();
-      g_info.track_ms = (uint32_t)strtoul(s, nullptr, 10);
+      g_info.track_ms = track_ms;
       end_write();
       break;
+    }
     default:
       break;
   }

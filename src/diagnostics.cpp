@@ -242,6 +242,7 @@ void print_report() {
   LOGLN(F("--- task stacks (smallest free ever) ----------------------"
                    "---------------"));
   print_stack("loopTask");
+  if (radio_mode_has_a2dp(management_radio_mode())) print_stack("BtAppT");
   print_stack("ui");
   print_stack("leds");
   print_stack("dfplayer");

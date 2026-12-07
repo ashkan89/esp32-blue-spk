@@ -20,6 +20,7 @@
 #include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <math.h>
+#include <nvs.h>
 
 namespace {
 constexpr unsigned SCENES = 8, FAVORITES = 6, ALTERNATIVES = 8;
@@ -38,6 +39,8 @@ Favorite favorites[FAVORITES]{};
 Options options;
 char alternatives[ALTERNATIVES][192]{};
 uint8_t remembered[3] = {40, 40, 40};
+constexpr const char *VOLUME_NAMESPACE = "product-vol";
+constexpr const char *BT_VOLUME_KEY = "bluetooth";
 portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 bool storage, initialized, dirty;
 uint32_t dirtyAt, focusUntil, focusDuration, lastTick;
@@ -71,6 +74,22 @@ uint16_t lastFolder, lastTrack;
 const char *sceneNames[] = {"Focus", "Evening", "Bedside", "Party"};
 
 void changed() { dirty = true; dirtyAt = millis(); }
+void loadBluetoothVolume() {
+  nvs_handle_t handle;
+  if (nvs_open(VOLUME_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return;
+  uint8_t volume;
+  if (nvs_get_u8(handle, BT_VOLUME_KEY, &volume) == ESP_OK && volume <= 127)
+    remembered[RADIO_MODE_BLUETOOTH] = volume;
+  nvs_close(handle);
+}
+bool saveBluetoothVolume() {
+  nvs_handle_t handle;
+  if (nvs_open(VOLUME_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return false;
+  esp_err_t result = nvs_set_u8(handle, BT_VOLUME_KEY, remembered[RADIO_MODE_BLUETOOTH]);
+  if (result == ESP_OK) result = nvs_commit(handle);
+  nvs_close(handle);
+  return result == ESP_OK;
+}
 bool readFile(const char *name, JsonDocument &doc) {
   if (!storage) return false;
   File f = LittleFS.open(name, "r");
@@ -249,6 +268,9 @@ void product_begin() {
   JsonDocument doc;
   if ((readFile("/product.json", doc) || readFile("/product.json.bak", doc)) &&
       doc["schema"] == 1) decode(doc.as<JsonVariantConst>());
+  // Older firmware stored the Bluetooth volume in product.json. Use it until
+  // the user changes volume and a value has been committed to NVS.
+  loadBluetoothVolume();
   product_pairing_window(120);
   product_event("boot", esp_reset_reason());
   product_event(storage ? "storage-ready" : "storage-unavailable");
@@ -550,7 +572,12 @@ void product_loop() {
   if (player.volume_seq != lastVolumeSeq) {
     lastVolumeSeq = player.volume_seq; overlayVolume = player.volume;
     volumeOverlayUntil = now + 1400;
-    remembered[management_radio_mode()] = product_volume_limit(player.volume); changed();
+    uint8_t &volume = remembered[management_radio_mode()];
+    const uint8_t next = product_volume_limit(player.volume);
+    if (volume != next) {
+      volume = next;
+      changed();
+    }
     if (player.volume > options.volumeMax) management_media_action("volume", options.volumeMax);
   }
   if (noiseMode && now - noiseRequestedAt > 3000 && (net_radio_active() || df_player_active() ||
@@ -584,10 +611,15 @@ void product_loop() {
   if (alarm.state == ALARM_RINGING) view = {0xffb347, 100, (uint8_t)(now % 1500 < 750 ? 120 : 35), 6};
   if (battery_critical()) view = {0xff3333, 100, (uint8_t)(now % 2000 < 500 ? 50 : 0), 7};
   portENTER_CRITICAL(&lock); ringView = view; portEXIT_CRITICAL(&lock);
-  // Filesystem serialization temporarily needs several KiB. Defer automatic
-  // volume persistence until the decoder has returned its working memory.
+  // Wait for the slider to settle. Bluetooth writes a single NVS value to
+  // avoid building and parsing product.json while Bluedroid is active.
   if (dirty && now - dirtyAt > 10000 && !management_update_busy() && !net_radio_active()) {
-    dirty = false; if (!save()) product_event("settings-save-failed");
+    const bool bluetooth = radio_mode_has_a2dp(management_radio_mode());
+    dirty = !(bluetooth ? saveBluetoothVolume() : save());
+    if (dirty) {
+      dirtyAt = now;
+      product_event("settings-save-failed");
+    }
   }
   if (management_radio_mode() == RADIO_MODE_DFPLAYER) {
     DfStatus df; df_player_snapshot(&df);

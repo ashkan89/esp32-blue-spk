@@ -1,0 +1,61 @@
+{
+  "ok": true,
+  "source": "SD card",
+  "online": true,
+  "totalTracks": 54,
+  "reportedFolders": 0,
+  "scanning": false,
+  "scanned": false,
+  "scanDone": 0,
+  "scanTotal": 99,
+  "track": 1,
+  "folder": 1,
+  "busy": false,
+  "folders": [
+    {
+      "folder": 1,
+      "files": 2
+    },
+    {
+      "folder": 2,
+      "files": 2
+    },
+    {
+      "folder": 3,
+      "files": 2
+    },
+    {
+      "folder": 4,
+      "files": 2
+    },
+    {
+      "folder": 5,
+      "files": 2
+    },
+    {
+      "folder": 6,
+      "files": 2
+    },
+    {
+      "folder": 7,
+      "files": 2
+    },
+    {
+      "folder": 8,
+      "files": 2
+    },
+    {
+      "folder": 9,
+      "files": 2
+    },
+    {
+      "folder": 10,
+      "files": 2
+    },
+    {
+      "folder": 11,
+      "files": 2
+    }
+  ],
+  "knownFolders": 11
+}

@@ -62,6 +62,7 @@
  *
  */
 
+#include <atomic>
 #include <WiFi.h>
 #include <esp_gap_bt_api.h>
 #include <esp_system.h>
@@ -202,32 +203,11 @@ static I2SConfig make_i2s_config() {
   cfg.channels = 2;
   cfg.bits_per_sample = 16;
   cfg.i2s_format = I2S_STD_FORMAT;
-  /*
-   * How much DMA to claim, which is a different answer in each radio mode.
-   *
-   * These two multiply into dma_frame_num, and dma_desc_num stays at 6, so the
-   * bytes actually held are 6 * (buffer_count * buffer_size) -- 18 kB at the
-   * figures below, about 104 ms at 44.1 kHz. In Bluetooth mode that is right
-   * and it is free: Wi-Fi is off, the dashboard is not there, and nothing else
-   * wants the internal heap.
-   *
-   * In a Wi-Fi mode it is neither. The same memory has to cover the dashboard,
-   * an MP3 decoder (32.5 kB, measured), the jitter buffer and the UPnP
-   * renderer's working regions, on a WROOM that has about 100 kB of heap once
-   * the station is up -- and 104 ms of DMA buys nothing there that the jitter
-   * buffer is not already buying. Nine kilobytes of DMA is worth more as heap.
-   *
-   * Halved rather than cut to the bone: 52 ms is still several times what the
-   * decoder's write cadence needs, and it is the DMA's job to smooth that
-   * cadence, not the network's -- the network is the ring's problem.
-   *
-   * A WROVER in a Wi-Fi mode does not need the saving (its ring and the
-   * renderer's block are in external RAM) but takes it anyway, so that both
-   * boards run the same audio path in the same mode. 52 ms is not a compromise
-   * on either.
-   */
+  // AudioTools uses six DMA descriptors, each holding buffer_count * buffer_size
+  // bytes. The WROOM reserves 9 KiB for stack/heap activity by using 52 ms of
+  // DMA at 44.1 kHz. Keep the longer jitter margin on WROVER in Bluetooth mode.
   const bool network_mode = radio_mode_has_wifi(management_stored_radio_mode());
-  cfg.buffer_count = network_mode ? 3 : 6;  // keep count * size <= 4092
+  cfg.buffer_count = (BOARD_IS_WROOM || network_mode) ? 3 : 6;
   cfg.buffer_size = 512;
   cfg.use_apll = true;
   cfg.auto_clear = true;   // emit silence on underrun, never replay a stale buffer
@@ -392,16 +372,12 @@ static void poll_console() {}
  */
 class LoudVolumeControl : public A2DPVolumeControl {
  public:
-  LoudVolumeControl() {
-    volumeFactorMax = 128;  // linear: the factor is just the slider position
-    volumeFactor = 128;     // unity until the phone tells us otherwise
-  }
-
   void update_audio_data(Frame *data, uint16_t frameCount) override {
     if (data == nullptr) return;
+    const int32_t gain = gain_.load(std::memory_order_relaxed);
     for (uint16_t i = 0; i < frameCount; i++) {
-      data[i].channel1 = shape(data[i].channel1);
-      data[i].channel2 = shape(data[i].channel2);
+      data[i].channel1 = shape(data[i].channel1, gain);
+      data[i].channel2 = shape(data[i].channel2, gain);
     }
 
     /*
@@ -435,20 +411,22 @@ class LoudVolumeControl : public A2DPVolumeControl {
   /// 0..127 used directly as the factor -> amplitude tracks the slider.
   void set_volume(uint8_t volume) override {
     volume = product_volume_limit(volume);
-    volumeFactor = (int32_t)(volume * OUTPUT_GAIN + 0.5f);
+    gain_.store((int32_t)(volume * OUTPUT_GAIN + 0.5f), std::memory_order_relaxed);
     ps_set_volume(volume);  // and the UI gets to draw the popup
   }
 
  private:
+  static constexpr int32_t UNITY = 128;
+  std::atomic<int32_t> gain_{UNITY};
   static const int32_t CEILING = 32767;
   static const int32_t KNEE = 24576;           // 0.75 of full scale
   static const int32_t ROOM = CEILING - KNEE;  // width of the soft region
 
-  int16_t shape(int32_t sample) {
-    int32_t v = sample * volumeFactor / volumeFactorMax;
+  static int16_t shape(int32_t sample, int32_t gain) {
+    int32_t v = sample * gain / UNITY;
 
     // Not boosting? Then v cannot leave int16 range, so there is nothing to do.
-    if (volumeFactor <= volumeFactorMax) return (int16_t)v;
+    if (gain <= UNITY) return (int16_t)v;
 
     int32_t mag = v < 0 ? -v : v;
     if (mag > KNEE) {
@@ -464,9 +442,76 @@ class LoudVolumeControl : public A2DPVolumeControl {
 
 LoudVolumeControl volume_control;
 class SpeakerSink : public BluetoothA2DPSink {
+  // The display's longest metadata field is 64 bytes. Allow extra input for
+  // UTF-8 and sanitisation while bounding memory queued by a connected player.
+  static constexpr size_t MAX_METADATA_BYTES = 512;
+
  public:
   using BluetoothA2DPSink::BluetoothA2DPSink;
+
  protected:
+  // Use the ESP-IDF metadata pointer only while its callback is active. The
+  // dispatcher copies it into the same allocation as the event parameters.
+  void app_alloc_meta_buffer(esp_avrc_ct_cb_param_t *) override {}
+
+  bool app_work_dispatch(app_callback_t callback, uint16_t event,
+                         void *params, int param_len) override {
+    bt_app_msg_t msg{};
+    msg.sig = BT_APP_SIG_WORK_DISPATCH;
+    msg.event = event;
+    msg.cb = callback;
+    if (param_len == 0) return app_send_msg(&msg);
+    if (!params || param_len < 0) return false;
+
+    if (callback == ccall_av_hdl_avrc_tg_evt &&
+        event == ESP_AVRC_TG_SET_ABSOLUTE_VOLUME_CMD_EVT) {
+      // Carry the seven-bit value in the queue item itself. The BtAppT task
+      // still processes it in order with AVRCP connection and notify events.
+      msg.event = static_cast<esp_avrc_tg_cb_param_t *>(params)->set_abs_vol.volume & 0x7f;
+      msg.cb = [](uint16_t volume, void *) {
+        esp_avrc_tg_cb_param_t param{};
+        param.set_abs_vol.volume = static_cast<uint8_t>(volume);
+        ccall_av_hdl_avrc_tg_evt(ESP_AVRC_TG_SET_ABSOLUTE_VOLUME_CMD_EVT, &param);
+      };
+      return app_send_msg(&msg);
+    }
+
+    const bool metadata = callback == ccall_av_hdl_avrc_evt &&
+                          event == ESP_AVRC_CT_METADATA_RSP_EVT;
+    size_t text_len = 0;
+    if (metadata) {
+      const auto &response = static_cast<esp_avrc_ct_cb_param_t *>(params)->meta_rsp;
+      if (!response.attr_text || response.attr_length < 0) return false;
+      text_len = std::min(static_cast<size_t>(response.attr_length), MAX_METADATA_BYTES);
+    }
+    const size_t payload_len = static_cast<size_t>(param_len);
+    msg.param = malloc(payload_len + (metadata ? text_len + 1 : 0));
+    if (!msg.param) return false;
+    memcpy(msg.param, params, payload_len);
+    if (metadata) {
+      auto &response = static_cast<esp_avrc_ct_cb_param_t *>(msg.param)->meta_rsp;
+      auto *text = static_cast<uint8_t *>(msg.param) + payload_len;
+      memcpy(text, response.attr_text, text_len);
+      text[text_len] = 0;
+      response.attr_text = text;
+    }
+    if (app_send_msg(&msg)) return true;
+    free(msg.param);
+    return false;
+  }
+
+  void av_hdl_avrc_evt(uint16_t event, void *params) override {
+    if (event == ESP_AVRC_CT_METADATA_RSP_EVT) {
+      const auto &response = static_cast<esp_avrc_ct_cb_param_t *>(params)->meta_rsp;
+      // BtAppT frees the message and its trailing text together.
+      if (avrc_metadata_callback) {
+        avrc_metadata_callback(response.attr_id, response.attr_text);
+      }
+      return;
+    }
+    BluetoothA2DPSink::av_hdl_avrc_evt(event, params);
+  }
+
   void app_gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) override {
     // Discovery alone is not admission control: reject new pairing challenges
     // outside the physical pairing window, while stored bonds can reconnect.
@@ -1166,8 +1211,8 @@ static void service_bluetooth_start() {
   if (!radio_mode_has_a2dp(management_radio_mode())) return;
 
   const uint32_t heap_before = ESP.getFreeHeap();
-  a2dp_sink.start(DEVICE_NAME);
   a2dp_sink.set_volume(product_start_volume());
+  a2dp_sink.start(DEVICE_NAME);
   bt_started = true;
   bt_started_at = millis();
   management_set_bt_active(true);
