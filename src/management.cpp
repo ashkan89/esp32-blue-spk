@@ -4252,7 +4252,7 @@ void handleDlnaPost() {
     dlna_set_enabled(settings.dlnaEnabled);
     saveSettings();
   }
-  if ((body["action"] | "") == "stop") dlna_stop();
+  if ((body["action"] | "") == "stop") net_radio_stop_cast();
   handleDlnaGet();
 }
 

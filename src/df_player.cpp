@@ -10,6 +10,7 @@
 #include <freertos/task.h>
 
 #include "player_state.h"
+#include "net_radio.h"
 
 /*
  * The YX5200 serial protocol, in full, because it is small and the libraries
@@ -218,7 +219,18 @@ void dropFolderIndex() {
 }
 
 bool frame(uint8_t cmd, uint16_t param = 0) {
-  return push(Command{OP_FRAME, cmd, param});
+  if (!push(Command{OP_FRAME, cmd, param})) return false;
+  switch (cmd) {
+    case CMD_PLAY:
+    case CMD_NEXT:
+    case CMD_PREV:
+    case CMD_TRACK:
+    case CMD_FOLDER_FILE:
+    case CMD_MP3_FOLDER:
+      if (net_radio_owns_dac()) net_radio_stop();
+      break;
+  }
+  return true;
 }
 
 /// The same, from the driver task. Never blocks; a full queue drops the frame,
@@ -980,6 +992,10 @@ bool df_player_begin(DfSource source, uint8_t volume, uint8_t eq, DfLoop loop) {
   statusLock = xSemaphoreCreateMutex();
   commands = xQueueCreate(24, sizeof(Command));
   if (statusLock == nullptr || commands == nullptr) {
+    if (statusLock) vSemaphoreDelete(statusLock);
+    if (commands) vQueueDelete(commands);
+    statusLock = nullptr;
+    commands = nullptr;
     LOGLN("[df] out of memory: driver not started");
     return false;
   }
@@ -1008,6 +1024,11 @@ bool df_player_begin(DfSource source, uint8_t volume, uint8_t eq, DfLoop loop) {
   // web server live.
   if (xTaskCreatePinnedToCore(driverTask, "dfplayer", 4096, nullptr, 1, nullptr,
                               0) != pdPASS) {
+    Serial2.end();
+    vSemaphoreDelete(statusLock);
+    vQueueDelete(commands);
+    statusLock = nullptr;
+    commands = nullptr;
     LOGLN("[df] could not start the driver task");
     return false;
   }
@@ -1093,6 +1114,10 @@ void df_player_loop() {
   static PsPlayback last_playback = PS_STOPPED;
   static bool last_busy;
   static uint8_t last_volume = 0xFF;
+  if (net_radio_owns_dac()) {
+    last_primed = false;
+    return;
+  }
 
   DfStatus s;
   // A stale copy would publish "No module" and then correct itself, which the
@@ -1126,7 +1151,8 @@ void df_player_loop() {
     strlcpy(detail, df_source_name(s.source), sizeof(detail));
   }
 
-  if (!last_primed || s.online != last_online) {
+  const bool republish = !last_primed;
+  if (republish || s.online != last_online) {
     last_primed = true;
     last_online = s.online;
     // Connecting clears nothing, but disconnecting wipes the track text -- so
@@ -1144,11 +1170,11 @@ void df_player_loop() {
   const PsPlayback playback = s.state == DF_PLAYING  ? PS_PLAYING
                               : s.state == DF_PAUSED ? PS_PAUSED
                                                      : PS_STOPPED;
-  if (playback != last_playback) {
+  if (republish || playback != last_playback) {
     last_playback = playback;
     ps_set_playback(playback);
   }
-  if (s.busy != last_busy) {
+  if (republish || s.busy != last_busy) {
     last_busy = s.busy;
     ps_set_streaming(s.busy);
   }
@@ -1162,7 +1188,7 @@ void df_player_loop() {
   // which the screens read as "unknown" and print as a dash. Written once --
   // ps_set_sample_rate has no change test of its own and this never changes.
   static bool rate_sent;
-  if (!rate_sent) {
+  if (republish || !rate_sent) {
     rate_sent = true;
     ps_set_sample_rate(44100);
   }

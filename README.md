@@ -432,7 +432,7 @@ the backend — not in the dashboard, which only decides what to *draw*.
 
 | Environment | Module | Flash | PSRAM | Internet radio | DLNA | BLE control |
 |---|---|---|---|---|---|---|
-| `esp32_wroom_32d_16mb` | ESP32-WROOM-32D | 16 MB (verified at boot) | none | no (opt-in flag) | no (opt-in flag) | no |
+| `esp32_wroom_32d_16mb` | ESP32-WROOM-32D | 16 MB (verified at boot) | none | yes | yes | no |
 | `esp32_wrover_e_n16r8` | ESP32-WROVER-E-N16R8 | 16 MB (verified at boot) | 8 MB fitted, ~4 MiB usable | yes | yes | staged |
 
 Both are **classic ESP32** — Bluetooth 4.2 BR/EDR, Xtensa LX6, one shared 2.4 GHz
@@ -2797,10 +2797,9 @@ The speaker can appear on the network as a **UPnP AV MediaRenderer**. A control
 point — BubbleUPnP, Hi-Fi Cast, VLC, foobar2000, a NAS's own web UI — finds it,
 hands it a URL, and it fetches and plays the media itself.
 
-It runs in **both Wi-Fi profiles**: Wi-Fi only, and Wi-Fi + DFPlayer. There is
-no reason a speaker that is on the network and has a decoder should not accept a
-track, and in the DFPlayer profile a push from a controller simply stops the
-card and takes over — the same one-active-source rule everything else follows.
+Both WROOM and WROVER support casting in **Wi-Fi only** and **Wi-Fi + DFPlayer**.
+A cast pauses the DFPlayer before taking over the output. Starting a track on
+the DFPlayer stops the network player.
 
 **It is off by default.** Turn it on under **Radio → Play from a phone or NAS**.
 
@@ -2816,18 +2815,16 @@ card and takes over — the same one-active-source rule everything else follows.
 
 ### Supported media
 
-**MP3 and AAC-LC, over plain `http://`.** That is the whole list, and it is what
-`GetProtocolInfo` advertises rather than the usual wildcard — a controller that
-checks before sending gets a truthful answer instead of a failure afterwards.
+**MP3 and ADTS AAC over plain HTTP.** The media URL must be reachable from the
+speaker. Configure the controller to send or transcode to one of these formats.
+MP4/M4A containers require a demuxer and are outside the advertised formats.
 
 The reason is that the renderer has no decoder of its own: it hands the URL to
 the same pipeline internet radio uses, so it plays exactly what the radio plays.
 That is also why it is only compiled where the radio is.
 
-`https://` is refused, deliberately and immediately. There is room on this chip
-for one TLS session and the firmware updater owns it; letting a controller queue
-an https URL would produce a stream that fails a minute later instead of an
-error the controller can show.
+The controller must submit an `http://` URL. The network player can follow an
+HTTPS redirect when its internal heap budget permits a TLS connection.
 
 Seeking, pause-and-resume, playlists and gapless are not implemented. `Pause`
 behaves as `Stop` and reports `STOPPED`, because a live http read has nothing to
@@ -2899,17 +2896,10 @@ it. That is what a stack canary does: it fires when the margin runs out, naming
 whatever happened to be deepest at that moment rather than whatever spent the
 stack. It is a genuinely misleading failure and worth recognising on sight.
 
-Two changes, in order of which one is the fix:
-
-1. **The buffers moved to external RAM.** One `Scratch` block, allocated when
-   the renderer starts and released when it stops, carved into named regions
-   with the aliasing rules written down beside them. This is also the answer to
-   "why fit 8 MB of PSRAM and then put kilobytes on an 8 kB stack".
-
-2. **`SET_LOOP_TASK_STACK_SIZE(12288)`.** The margin behind the fix. A stack
-   that is exactly large enough is the same shape of problem as an IRAM segment
-   with 684 bytes free, and this project has already had one of those. It costs
-   4 kB of internal DRAM, which both targets have.
+The firmware gives the loop task 12 KiB of stack with
+`SET_LOOP_TASK_STACK_SIZE(12288)`. The current renderer allocates a SOAP body
+only for actions that need arguments and frees it when the request finishes.
+Service descriptions and XML fields are written in bounded pieces.
 
 And so it is visible the next time rather than fatal, `loop()` now checks its own
 high-water mark every five seconds and warns once per threshold crossing when it
@@ -2929,18 +2919,17 @@ The dashboard's `WebServer` cannot serve this. UPnP eventing uses `SUBSCRIBE`,
 against a fixed table of methods and drops the connection on anything else
 (`Parsing.cpp`: *"Unknown HTTP Method"*). There is no hook to add one.
 
-So the renderer runs a small HTTP/1.1 server of its own on port **49494**, which
-also keeps unauthenticated UPnP traffic off the authenticated dashboard. It
-costs one listening socket and one UDP socket, both serviced from `loop()` — no
-extra task, and its working buffers live in external RAM rather than on that
-task's stack, for the reason the section above is about. Every operation is bounded: a request that does not
-arrive within 600 ms is dropped, a body over 4 kB is refused, and at most one
-`NOTIFY` is sent per loop pass so a controller that walked away cannot stall
-anything with a connect timeout. Connections are persistent, as HTTP/1.1
-controllers expect: a connection is kept after its response and the next
-request on it is served there, and it is closed when the controller closes it
-or after four seconds idle — the side that closes first sits in TIME-WAIT for
-two minutes, and this build has sixteen TCP PCBs in total.
+The renderer serves HTTP/1.1 on the Wi-Fi station address at port **49494**.
+It reads each request incrementally and gives it up to 1.5 seconds to complete.
+Bodies up to 64 KiB are consumed in full. SOAP argument parsing retains a
+prefix of up to 2 KiB on WROOM and 4 KiB on WROVER. Idle connections can be
+reused for four seconds. Event callbacks use IPv4 addresses and connect
+asynchronously.
+
+On WROOM the stream ring shrinks to fit the available contiguous internal RAM.
+On WROVER the ring, station list, telemetry history and renderer body buffers
+can use PSRAM. The player logs free internal heap and its largest available
+block when it cannot start a decoder.
 
 ### Resolved: the panics when a controller presses Play
 
@@ -2988,18 +2977,16 @@ in `audiotools_ram.cpp` only changed *which* block sat after the small one.
 #### The fix
 
 `HttpHeader::resize()` is public and grows the vector properly.
-[src/net_radio.cpp](src/net_radio.cpp) now calls it on both the request and
-the reply header, every time a stream is built, before `begin()`:
+[src/net_radio.cpp](src/net_radio.cpp) resizes the request header before opening
+the stream. Its response reader uses a separate, bounded line buffer.
 
 ```cpp
 stream->httpRequest().header().resize(HTTP_MAX_LEN);
-stream->httpRequest().reply().resize(HTTP_MAX_LEN);
 ```
 
-Two lines; the account beside them in the source is long on purpose. The
-`ps_malloc` wrap stays for now as parity between the two boards (see the note
-in `platformio.ini` for how to retire it), and the heap guard stays because it
-is cheap and it is what turned a week of backtraces into one line with a mark.
+The `ps_malloc` wrapper keeps AudioTools' allocation behavior consistent
+between boards. The heap guard records where a stream was opening when a
+memory check failed.
 
 #### The second fault, found by the instrument the first one paid for
 

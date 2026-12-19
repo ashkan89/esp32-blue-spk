@@ -1,59 +1,24 @@
-/*
- * dlna.cpp -- the UPnP AV MediaRenderer described in dlna.h.
- *
- * Four things live here, in the order a controller meets them:
- *
- *   1. SSDP, on UDP 1900. How the speaker is found: it answers M-SEARCH and
- *      periodically announces itself, and says byebye on the way out.
- *   2. A small HTTP/1.1 server on DLNA_PORT, serving the device description,
- *      the three service descriptions, SOAP control and GENA eventing. It is
- *      hand-rolled because the Arduino WebServer drops any method it does not
- *      recognise, and UPnP needs SUBSCRIBE -- see the note in dlna.h.
- *   3. SOAP: parse the action out of the SOAPACTION header, pull the arguments
- *      out of the body, answer in the shape the specification requires.
- *   4. Eventing: a small subscription table and a NOTIFY when the transport or
- *      the volume changes, which is what makes a controller's play button
- *      light up on its own.
- *
- * Playback itself is not here. SetAVTransportURI + Play becomes
- * net_radio_play_url(), because the renderer's job -- fetch a URL, decode it,
- * put it on I2S -- is precisely what net_radio.cpp already does. The transport
- * state a controller reads back is the radio's own state, translated.
- *
- * Everything is serviced from loop(). Both sockets are polled non-blocking and
- * every operation here is bounded: a request that does not arrive within
- * REQUEST_TIMEOUT_MS is dropped, a body larger than REQUEST_BODY_MAX is
- * refused, and at most one NOTIFY is sent per loop pass. Nothing in this file
- * may stall the audio path, and the audio path never calls into it.
- *
- * Connections are persistent, as HTTP/1.1 controllers expect: a connection is
- * kept after its response and the next request on it is served there, and it
- * is closed when the peer closes it or after a few seconds idle. That is what
- * keeps this end out of TIME-WAIT -- the side that closes first sits there for
- * two minutes, and this build has sixteen TCP PCBs in total.
- */
+// SSDP discovery, UPnP AV control and eventing for the shared network player.
 
 #include "dlna.h"
-
 #include "heap_guard.h"
 
 #if CAP_DLNA
 
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WiFiUdp.h>
 #include <esp_mac.h>
 #include <esp_random.h>
 #include <errno.h>
 #include <lwip/sockets.h>
-#include <new>
+
 #include <string.h>
+#include <ctype.h>
 
 #include "app_config.h"
-#include "df_player.h"
 #include "management.h"
 #include "net_radio.h"
-#include "player_state.h"
+#include "dlna_request.h"
 
 /*
  * The renderer accepts exactly what the player accepts.
@@ -67,6 +32,8 @@ static_assert(DLNA_URI_MAX <= RADIO_PLAY_URL_MAX,
               "a URI the renderer accepts must fit the player's buffer");
 
 namespace {
+
+using namespace dlna_request;
 
 // ============================================================== constants ===
 
@@ -85,46 +52,10 @@ const uint32_t SSDP_ALIVE_MS = (SSDP_MAX_AGE / 2) * 1000UL;
 /// here and a slow answer looks like no answer.
 const uint32_t SSDP_MX_CAP_MS = 800;
 
-/*
- * How long one request may take to arrive, and why it is short.
- *
- * This is the worst case for which loop() is held up, and loop() is also where
- * the melodies, the spoken announcements, the DFPlayer poll and the web server
- * are serviced. The audio decoders are on their own tasks and are unaffected,
- * but a second of stall here is a second of stuttered chime.
- *
- * A UPnP request from a LAN controller arrives in single-digit milliseconds.
- * 600 ms is generous for that and cheap for the case this bounds: a client that
- * opens a connection and then says nothing. It is dropped, and a controller
- * that meant it will try again.
- */
-const uint32_t REQUEST_TIMEOUT_MS = 600;
-
-/*
- * How much of a request body is kept.
- *
- * Four kilobytes where there is external RAM to hold it, because a DIDL-Lite
- * metadata blob from a NAS routinely runs to two or three and there is no
- * reason to lose any of it.
- *
- * Two on a board without it. Only two things are ever read out of this buffer
- * -- CurrentURI and the <dc:title> inside CurrentURIMetaData -- and SOAP sends
- * arguments in the order the service description declares them, which puts
- * CurrentURI first. So the address always survives; what a truncated body can
- * cost is the track title, which is a line on a display. Two kilobytes of
- * internal heap on a WROOM is a decoder allocation, and that is not a line on a
- * display.
- *
- * readRequest() truncates rather than refusing, and drains the rest of the body
- * off the socket so the connection stays usable -- see the note there. Refusing
- * would turn "the title is missing" into "nothing plays".
- */
-#if BOARD_EXPECTS_PSRAM
-const size_t REQUEST_BODY_MAX = 4096;
-#else
-const size_t REQUEST_BODY_MAX = 2048;
-#endif
-const size_t REQUEST_LINE_MAX = 512;
+// Keep only the start of large SOAP bodies, but consume their entire framing.
+constexpr size_t REQUEST_BODY_MAX = BOARD_EXPECTS_PSRAM ? 4096 : 2048;
+constexpr size_t REQUEST_LINE_MAX = 512;
+constexpr uint32_t REQUEST_TIMEOUT_MS = 1500;
 
 /// GENA subscription lifetime, in seconds, and what we grant regardless of what
 /// was asked for. Long enough that a controller is not renewing constantly,
@@ -146,258 +77,74 @@ bool enabled;
 bool running;
 uint16_t port = DLNA_PORT;
 
-NetworkServer *http;
-WiFiUDP ssdp;
+int http = -1;
+int ssdp = -1;
+IPAddress advertisedIp;
 uint32_t nextAlive;
-/// When dlna_loop() may next try to start. Without this, a failing start --
-/// a multicast join that the interface will not accept, say -- is retried
-/// several thousand times a second for as long as the speaker is on.
 uint32_t nextStartAttempt;
 
-/*
- * Every working buffer this module needs, on the heap.
- *
- * These were locals. That was wrong, and it was wrong in a way that took a
- * board down: everything here runs on the Arduino loop task, whose stack is
- * 8 kB and is shared with the melodies, the DFPlayer poll, the web server and
- * the update check. sendNotify() alone had 2.5 kB of char arrays in one frame,
- * and serving a SOAP action nested another 2 kB under it. The result was a
- * stack canary panic on loopTask -- not at the moment the renderer did
- * anything, but at whatever happened to be deepest when the margin ran out,
- * which is why the backtrace pointed at the update check instead.
- *
- * Named heap regions instead. This is also the answer to "why fit 8 MB of
- * external RAM and then put kilobytes on an 8 kB stack".
- *
- * Two things about them are decided further down rather than here, and both
- * are about the WROOM: HOW MANY allocations they are (see SCRATCH_REGIONS) and
- * WHEN they are held (see scratchPersistent). On a WROVER neither question has
- * ever been interesting -- they live in external RAM for the renderer's life.
- *
- * ALIASING RULES, because these are shared and the compiler will not check:
- *
- *   body      the request body. Read by readRequest(), then read by the
- *             handler. Nothing else may touch it during a request.
- *   xml       intermediate XML: the event document before escaping, the
- *             DIDL-Lite metadata being searched.
- *   args      the SOAP argument fragment a handler builds, and the escaped
- *             event document. Never live at the same time as `xml`'s content
- *             is still needed -- sendNotify() builds xml then escapes into
- *             args, and reads neither afterwards.
- *   out       the finished response body. Written by sendSoapOk/Fault and by
- *             serveDeviceDescription, always LAST, always reading `args`.
- *   ssdp      the received datagram and the datagram being sent. serviceSsdp()
- *             and servicePending() are called in sequence from dlna_loop(),
- *             never nested, and serviceSsdp() is finished with the packet
- *             before it queues anything.
- *   uri       one escaped URI. Used inside a single handler at a time.
- *
- * Nothing here is re-entrant, and nothing needs to be: dlna_loop() is the only
- * caller and it runs on one task.
- */
-/*
- * SIX allocations rather than one, and the reason is measured.
- *
- * As a single struct this was 7,796 bytes on a WROOM, and the heap it has to
- * come out of while something is playing does not have 7,796 contiguous bytes
- * to give. The soak on 2026-09-13 is unambiguous: "no room for the 7796-byte
- * working block (21220 free, 5620 largest)". Twenty-one kilobytes free and the
- * renderer could not be served, because a decoder that has just taken 33 kB in
- * ten pieces leaves the tail of the heap in pieces too.
- *
- * Nothing here needs to be contiguous with anything else -- the regions are
- * separate buffers that happened to be written as one struct -- so the fix is
- * to stop asking for them to be. The largest single piece is now the request
- * body, and every one of them fits in the fragments that are actually there.
- */
-const size_t SCR_BODY = REQUEST_BODY_MAX;
-const size_t SCR_OUT = 2048;
-const size_t SCR_ARGS = 1200;
-const size_t SCR_XML = 1200;
-const size_t SCR_SSDP = 700;
-const size_t SCR_URI = DLNA_URI_MAX * 2;
+constexpr size_t RESPONSE_BYTES = 2304;
+constexpr size_t SSDP_BYTES = 512;
 
-struct Scratch {
-  char *body;
-  char *out;
-  char *args;
-  char *xml;
-  char *ssdp;
-  char *uri;
-};
-Scratch scr;
-bool scrHeld;
-
-/*
- * WHEN the block is held, which is a different question on the two boards.
- *
- * On a WROVER it is held for the life of the renderer, as it always has been:
- * it lives in external RAM, nothing else wants that RAM, and an allocation
- * that can never fail is one less thing to reason about.
- *
- * On a WROOM they are taken when there is something to do and given back at
- * the end of the pass, and that is not tidiness -- it is the difference
- * between a speaker that plays what a controller hands it and one that has to
- * be unplugged. Held from the moment the renderer starts, they are missing at
- * the one moment they are needed most: libhelix allocates ~33 kB in about ten
- * pieces when a stream starts, and on a WROOM with the dashboard up that is
- * the whole of the margin. Measured on COM3, 2026-09-13: 37,080 bytes free at
- * the decoder with them resident, 46,924 without. The renderer takes them back
- * afterwards out of what the stream left, which is what STREAM_WORKING_RESERVE
- * in net_radio.cpp exists to keep there.
- *
- * The renderer is idle almost all of the time -- a controller polls it about
- * once a second -- so the churn is a handful of malloc/free pairs a second and
- * nothing at all when the room is empty. If the memory cannot be had, the pass
- * does nothing and tries again on the next one: a missed SSDP answer is a
- * repeated discovery, and a missed request is a controller retry. Neither is a
- * board that stops answering.
- */
-bool scratchPersistent;
-uint32_t scratchDenied;  ///< passes that had work and no memory, for `diag`
-
-/// The regions and their sizes, in one place, so acquire and release cannot
-/// drift apart and neither can forget one.
-struct ScratchRegion {
-  char **slot;
-  size_t size;
-};
-const ScratchRegion SCRATCH_REGIONS[] = {
-    {&scr.body, SCR_BODY}, {&scr.out, SCR_OUT},   {&scr.args, SCR_ARGS},
-    {&scr.xml, SCR_XML},   {&scr.ssdp, SCR_SSDP}, {&scr.uri, SCR_URI},
+class Buffer {
+ public:
+  explicit Buffer(size_t len) : data((char *)board_alloc(len, true)) {}
+  ~Buffer() { board_free(data); }
+  Buffer(const Buffer &) = delete;
+  Buffer &operator=(const Buffer &) = delete;
+  char *const data;
 };
 
-void scratchFree() {
-  for (const auto &r : SCRATCH_REGIONS) {
-    board_free(*r.slot);
-    *r.slot = nullptr;
-  }
-  scrHeld = false;
-}
-
-bool scratchAcquire() {
-  if (scrHeld) return true;
-  for (const auto &r : SCRATCH_REGIONS) {
-    *r.slot = (char *)board_alloc(r.size, /*allow_internal=*/true);
-    if (!*r.slot) {
-      // Read before the unwind: after scratchFree() the numbers describe a heap
-      // that has just had everything handed back to it, which is not the heap
-      // that refused.
-      const unsigned freeThen = (unsigned)heap_caps_get_free_size(
-          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      const unsigned largestThen = (unsigned)heap_caps_get_largest_free_block(
-          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      // All or nothing. A half-acquired set would be a null dereference the
-      // first time a handler reached the region that did not arrive.
-      scratchFree();
-      // Logged once. A renderer that cannot get its memory is worth knowing
-      // about -- it means something playing has taken the room
-      // STREAM_WORKING_RESERVE was supposed to keep -- but a line per pass
-      // would bury the reason.
-      if (!scratchDenied) {
-        LOGF("[dlna] no room for a %u-byte working region (%u usable, %u "
-             "largest). Answering nothing this pass; the controller will "
-             "retry.\n", (unsigned)r.size, freeThen, largestThen);
-      }
-      scratchDenied++;
-      return false;
-    }
-  }
-  scrHeld = true;
-  return true;
-}
-
-/// Gives the regions back, unless this board holds them for the renderer's
-/// life. Called once at the end of dlna_loop(), so a request that spans
-/// several functions sees one consistent set of buffers throughout.
-void scratchRelease() {
-  if (scratchPersistent || !scrHeld) return;
-  scratchFree();
-}
-
-/// Every region, for the log line and the console. Not sizeof(Scratch) any
-/// more -- that is six pointers.
-size_t scratchBytes() {
-  size_t total = 0;
-  for (const auto &r : SCRATCH_REGIONS) total += r.size;
-  return total;
-}
-
-/*
- * M-SEARCH answers that are not due yet.
- *
- * The specification asks a device to wait a random fraction of the searcher's
- * MX before replying, so that a hundred devices do not answer in the same
- * millisecond. The obvious way to do that is delay(), and the obvious way is
- * wrong here: this runs on the Arduino loop task, which also services the web
- * server, the melodies, the spoken announcements and the DFPlayer. Sleeping
- * most of a second in it to be polite to a network stalls all of them.
- *
- * So the answer is queued with a due time and sent from dlna_loop(). A search
- * for "ssdp:all" produces six of these at once, which is why the queue is not
- * one entry.
- */
 struct PendingReply {
-  bool used;
-  IPAddress to;
-  uint16_t port;
+  const char *st;
+  sockaddr_in to;
   uint32_t dueAt;
-  char st[80];
 };
 PendingReply pending[8];
 
-/*
- * Open connections between requests: HTTP/1.1 persistent connections.
- *
- * TCP puts whichever side closes FIRST into TIME-WAIT for 2 * TCP_MSL -- two
- * minutes on this build -- and this IDF caps TCP PCBs at sixteen
- * (CONFIG_LWIP_MAX_ACTIVE_TCP). A controller discovering the renderer makes a
- * dozen short requests in a few seconds and then polls it once a second for as
- * long as it is playing. Answering each with "Connection: close" and calling
- * stop() made this firmware the active closer every time, and the heap guard
- * duly reported "15 of 16 PCBs in TIME-WAIT" while a phone was doing nothing
- * more than looking at the speaker. lwIP evicts the oldest TIME-WAIT entry
- * when the seventeenth connection arrives, so nothing failed outright -- but a
- * slot pinned for two minutes by a request that took two milliseconds is the
- * wrong way round.
- *
- * The first attempt at this parked each answered connection for a second and
- * waited for the controller's FIN, so that the close would be the passive one.
- * The guard's port census then showed every TIME-WAIT entry still belonged to
- * the renderer: the Android controller does not hang up after a response, it
- * keeps the connection and sends its next request down it, which is what
- * HTTP/1.1 says a client may do. Discarding what arrived and closing after a
- * second was therefore worse than the original, not better.
- *
- * So the server now does what the client expects. A connection stays in this
- * table after its response, and a request that arrives on it is served there;
- * it is closed when the peer closes it (the passive close, no TIME-WAIT) or
- * when it has been idle for IDLE_MS. A controller polling once a second lives
- * on one connection instead of costing a PCB per poll. Outbound NOTIFY sockets
- * sit in the same table with `serve` false: the controller's "200 OK" is read
- * and discarded on the way to its FIN, and it too is closed by idleness if
- * the controller never sends one.
- *
- * Cost: up to PARKED_MAX sockets held open, each with the client's ~1.4 kB
- * receive buffer. When the table is full the extra connection is closed after
- * its response, exactly as before. A NetworkClient copy shares the socket
- * handle, so parking a copy keeps the socket open until stop() is called on it.
- *
- * Nothing here is served for longer than one request per pass, and a parked
- * connection with nothing on it costs one non-blocking peek per pass.
- */
-const uint32_t IDLE_MS = 4000;
-const size_t PARKED_MAX = 6;
+constexpr uint32_t IDLE_MS = 4000;
+constexpr size_t PARKED_MAX = BOARD_EXPECTS_PSRAM ? 6 : 4;
+
+// lwIP owns the receive queue. A socket here needs no second Arduino
+// receive buffer or heap allocation for a shared client handle.
+class ControlSocket {
+ public:
+  int fd() const { return socketFd; }
+  void set(int fd) { socketFd = fd; }
+  void stop() {
+    if (socketFd >= 0) close(socketFd);
+    socketFd = -1;
+  }
+
+ private:
+  int socketFd = -1;
+};
 
 struct Parked {
-  bool used;
-  bool serve;  ///< requests arriving here are served; false = an outbound NOTIFY
-  NetworkClient client;
+  ControlSocket client;
   uint32_t deadline;
 };
 Parked parked[PARKED_MAX];
+size_t nextClient;
 
-void serveRequest(NetworkClient &client);
+// Only one request is assembled at a time. Idle sockets have no body or
+// ControlSocket receive buffer. Raw reads leave subsequent requests queued.
+struct HttpInput {
+  Parked *slot;
+  Request req;
+  char line[REQUEST_LINE_MAX];
+  char *body;
+  size_t lineUsed;
+  size_t headersRead;
+  size_t bodyRead;
+  size_t bodyKeep;
+  bool headersDone;
+};
+HttpInput input;
+
+bool headOnly;
+bool closeResponse;
+uint32_t writeDeadline;
 
 // =========================================================== renderer state ==
 
@@ -420,9 +167,21 @@ uint8_t lastVolume = 0xFF;
 uint32_t soapRequests;
 uint32_t lastActionAt;
 
+const char SINK_PROTOCOL_INFO[] PROGMEM =
+    "http-get:*:audio/mpeg:*,"
+    "http-get:*:audio/mp3:*,"
+    "http-get:*:audio/x-mpeg:*,"
+    "http-get:*:audio/mpeg3:*,"
+    "http-get:*:audio/aac:*,"
+    "http-get:*:audio/aacp:*,"
+    "http-get:*:audio/x-aac:*,"
+    "http-get:*:audio/vnd.dlna.adts:*";
+
+enum EventService : uint8_t { EVENT_TRANSPORT, EVENT_RENDERING, EVENT_CONNECTION };
+
 struct Subscription {
   bool used;
-  bool avTransport;  ///< false = RenderingControl
+  EventService service;
   char sid[42];      ///< "uuid:" + 36 + NUL
   char callback[120];
   uint32_t expiresAt;
@@ -433,107 +192,12 @@ Subscription subs[DLNA_MAX_SUBSCRIPTIONS];
 
 // ================================================================ helpers ===
 
-void copyString(char *dst, size_t size, const char *src) {
-  if (!dst || !size) return;
-  if (!src) {
-    dst[0] = '\0';
-    return;
-  }
-  snprintf(dst, size, "%s", src);
-}
-
-/// XML text escaping. Bounded, and it truncates rather than overflowing: a
-/// title that does not fit is a cosmetic problem, a buffer that does not fit is
-/// not.
-void xmlEscape(char *dst, size_t size, const char *src) {
-  if (!dst || !size) return;
-  size_t out = 0;
-  for (const char *p = src ? src : ""; *p && out + 7 < size; p++) {
-    const char *rep = nullptr;
-    switch (*p) {
-      case '&': rep = "&amp;"; break;
-      case '<': rep = "&lt;"; break;
-      case '>': rep = "&gt;"; break;
-      case '"': rep = "&quot;"; break;
-      case '\'': rep = "&apos;"; break;
-      default: break;
-    }
-    if (rep) {
-      const size_t n = strlen(rep);
-      memcpy(dst + out, rep, n);
-      out += n;
-    } else if ((unsigned char)*p >= 0x20) {
-      dst[out++] = *p;
-    }
-  }
-  dst[out] = '\0';
-}
-
-/*
- * The value of one XML element, by local name.
- *
- * Deliberately not a parser. SOAP bodies arriving here are small, from a known
- * set of controllers, and every value we want is a leaf element -- so finding
- * "<Tag" and reading to "</" is enough, and it cannot recurse, allocate or run
- * long on hostile input. Namespace prefixes are ignored by matching on the
- * local name after any colon.
- *
- * Returns false when the element is absent, which callers treat as "argument
- * not supplied" rather than as an error.
- */
-bool xmlValue(const char *body, const char *tag, char *out, size_t size) {
-  if (!body || !tag || !out || !size) return false;
-  out[0] = '\0';
-  const size_t tagLen = strlen(tag);
-  for (const char *p = body; (p = strchr(p, '<')) != nullptr; p++) {
-    const char *name = p + 1;
-    if (*name == '/' || *name == '?' || *name == '!') continue;
-    // Skip a namespace prefix, if any.
-    const char *colon = name;
-    while (*colon && *colon != '>' && *colon != ' ' && *colon != ':' &&
-           *colon != '/')
-      colon++;
-    const char *local = (*colon == ':') ? colon + 1 : name;
-    if (strncmp(local, tag, tagLen) != 0) continue;
-    const char c = local[tagLen];
-    if (c != '>' && c != ' ' && c != '/') continue;
-    const char *close = strchr(local, '>');
-    if (!close) return false;
-    if (close[-1] == '/') return false;  // self-closing: present but empty
-    const char *end = strstr(close + 1, "</");
-    if (!end) return false;
-    size_t len = (size_t)(end - close - 1);
-    if (len >= size) len = size - 1;
-    memcpy(out, close + 1, len);
-    out[len] = '\0';
-    return true;
-  }
-  return false;
-}
-
-/// Minimal XML entity decoding, in place. Controllers escape the URI they send.
-void xmlUnescape(char *s) {
-  char *w = s;
-  for (char *r = s; *r;) {
-    if (*r == '&') {
-      if (strncmp(r, "&amp;", 5) == 0) { *w++ = '&'; r += 5; continue; }
-      if (strncmp(r, "&lt;", 4) == 0) { *w++ = '<'; r += 4; continue; }
-      if (strncmp(r, "&gt;", 4) == 0) { *w++ = '>'; r += 4; continue; }
-      if (strncmp(r, "&quot;", 6) == 0) { *w++ = '"'; r += 6; continue; }
-      if (strncmp(r, "&apos;", 6) == 0) { *w++ = '\''; r += 6; continue; }
-      if (strncmp(r, "&#39;", 5) == 0) { *w++ = '\''; r += 5; continue; }
-    }
-    *w++ = *r++;
-  }
-  *w = '\0';
-}
-
 uint8_t toUpnpVolume(uint8_t v127) {
-  return (uint8_t)((uint16_t)v127 * UPNP_VOLUME_MAX / 127);
+  return (uint8_t)(((uint16_t)v127 * UPNP_VOLUME_MAX + 63) / 127);
 }
 uint8_t fromUpnpVolume(uint8_t v100) {
   if (v100 > UPNP_VOLUME_MAX) v100 = UPNP_VOLUME_MAX;
-  return (uint8_t)((uint16_t)v100 * 127 / UPNP_VOLUME_MAX);
+  return (uint8_t)(((uint16_t)v100 * 127 + UPNP_VOLUME_MAX / 2) / UPNP_VOLUME_MAX);
 }
 
 /// "H:MM:SS", UPnP's duration format.
@@ -542,110 +206,57 @@ void formatDuration(char *out, size_t size, uint32_t seconds) {
            (unsigned)((seconds / 60) % 60), (unsigned)(seconds % 60));
 }
 
-/*
- * Is this a URL this renderer can actually fetch and decode?
- *
- * Three separate refusals, and each one is a thing a controller really sends:
- *
- *   https      There is room on this chip for one TLS session and the firmware
- *              updater owns it. The radio has the same limitation and says so;
- *              rejecting here means the controller gets an immediate UPnP error
- *              instead of a stream that fails thirty seconds later.
- *   credentials  http://user:pass@host is a way to get a password into a log.
- *   length     Bounded because everything downstream is a fixed buffer.
- *
- * What it does NOT check is the codec, because the URL does not reliably say.
- * GetProtocolInfo advertises the honest list up front, and a container we
- * cannot decode fails in the radio with a message that names it.
- */
-bool uriAcceptable(const char *uri) {
-  if (!uri || !*uri) return false;
-  if (strlen(uri) >= DLNA_URI_MAX) return false;
-  if (strncasecmp(uri, "http://", 7) != 0) return false;
-  const char *authority = uri + 7;
-  const char *slash = strchr(authority, '/');
-  const char *at = strchr(authority, '@');
-  if (at && (!slash || at < slash)) return false;
-  return true;
+bool wouldBlock() {
+  return errno == EWOULDBLOCK || errno == EAGAIN;
 }
 
-// ============================================== persistent connections ====
-
-/// Keeps a connection open after its response so the peer can reuse it, or
-/// close it. Falls back to an immediate close when the table is full or the
-/// peer has already gone.
-void parkClient(NetworkClient &client, bool serve) {
-  if (!client.connected()) {
-    client.stop();
-    return;
-  }
-  for (auto &p : parked) {
-    if (p.used) continue;
-    p.used = true;
-    p.serve = serve;
-    p.client = client;
-    p.deadline = millis() + IDLE_MS;
-    return;
-  }
-  client.stop();
+void resetRequest() {
+  board_free(input.body);
+  input.body = nullptr;
+  input.slot = nullptr;
 }
 
-/*
- * One pass over the parked connections: serve what has arrived, close what
- * the peer has closed or left idle. At most one request is served per pass so
- * a chatty controller cannot hold loop() for longer than one request.
- */
-void serviceParked() {
-  const uint32_t now = millis();
-  bool servedOne = false;
-  for (auto &p : parked) {
-    if (!p.used) continue;
-    bool close = (int32_t)(now - p.deadline) >= 0;
-    if (!close) {
-      const int fd = p.client.fd();
-      if (fd < 0) {
-        close = true;
-      } else if (p.serve) {
-        // connected() peeks: false means the peer sent FIN and nothing is
-        // left to read, which makes our close the passive one.
-        if (!p.client.connected()) {
-          close = true;
-        } else if (!servedOne && p.client.available() > 0) {
-          servedOne = true;
-          serveRequest(p.client);
-          if (!p.client.connected()) close = true;
-          else p.deadline = millis() + IDLE_MS;
-        }
-      } else {
-        // An outbound NOTIFY: whatever the controller answers is discarded.
-        // What we are waiting for is the zero-length read that means FIN.
-        uint8_t sink[64];
-        for (int i = 0; i < 4; i++) {
-          const int n = recv(fd, sink, sizeof(sink), MSG_DONTWAIT);
-          if (n == 0) {
-            close = true;
-            break;
-          }
-          if (n < 0) {
-            if (errno != EWOULDBLOCK && errno != EAGAIN) close = true;
-            break;
-          }
-        }
-      }
-    }
-    if (close) {
-      p.client.stop();
-      p.used = false;
-    }
-  }
-}
-
-/// Closes everything parked, now. For dlna_stop().
 void dropParked() {
-  for (auto &p : parked) {
-    if (p.used) p.client.stop();
-    p.used = false;
+  resetRequest();
+  for (auto &p : parked) p.client.stop();
+}
+
+// Keep the bound for the whole response, including large SCPDs in flash.
+bool writeResponse(ControlSocket &client, const char *data, size_t len) {
+  while (len && client.fd() >= 0) {
+    const int sent = send(client.fd(), data, len, MSG_DONTWAIT);
+    if (sent > 0) {
+      data += sent;
+      len -= sent;
+    } else if (sent < 0 && wouldBlock() &&
+               (int32_t)(millis() - writeDeadline) < 0) {
+      delay(1);
+    } else {
+      client.stop();
+      return false;
+    }
   }
+  return len == 0;
+}
+
+bool writeResponse(ControlSocket &client, const char *data) {
+  return writeResponse(client, data, strlen(data));
+}
+
+bool writeEscaped(ControlSocket &client, const char *data, bool nested = false) {
+  char block[192];
+  size_t used = 0;
+  for (const char *p = data; *p; ++p) {
+    const char *entity = xmlEntity(*p, nested);
+    const size_t len = entity ? strlen(entity) : (unsigned char)*p >= 0x20;
+    if (used + len > sizeof(block)) {
+      if (!writeResponse(client, block, used)) return false;
+      used = 0;
+    }
+    if (len) memcpy(block + used, entity ? entity : p, len);
+    used += len;
+  }
+  return !used || writeResponse(client, block, used);
 }
 
 // ============================================================== identity ====
@@ -678,9 +289,7 @@ void buildIdentity() {
 
 DlnaTransport currentTransport() {
   if (!net_radio_running()) return DLNA_STOPPED;
-  RadioStatus r;
-  net_radio_snapshot(&r);
-  switch (r.state) {
+  switch (net_radio_cast_state(currentUri)) {
     case RADIO_PLAYING: return DLNA_PLAYING;
     case RADIO_CONNECTING:
     case RADIO_BUFFERING:
@@ -711,19 +320,16 @@ bool startPlayback() {
   heap_guard_mark("dlna: starting playback");
   if (!uriAcceptable(currentUri)) return false;
   if (!net_radio_running()) return false;
-  if (df_player_running() && df_player_active()) {
-    LOGLN("[dlna] stopping the DFPlayer: a controller asked for a stream");
-    df_player_stop();
-  }
-  const bool ok = net_radio_play_url(currentUri,
-                                     currentTitle[0] ? currentTitle : nullptr);
-  if (ok) ps_set_source(PS_SRC_RADIO);
-  return ok;
+  if (currentTransport() != DLNA_STOPPED) return true;
+  return net_radio_play_url(currentUri, currentTitle[0] ? currentTitle : nullptr,
+                            /*cast=*/true);
 }
 
 // ================================================================ eventing ==
 
 void markChanged();
+void dropNotify();
+extern Subscription *notifying;
 
 /// Frees any subscription that has not been renewed. A controller that walks
 /// out of range never unsubscribes, and without this the table fills with
@@ -733,6 +339,7 @@ void expireSubscriptions() {
   for (auto &s : subs) {
     if (s.used && (int32_t)(now - s.expiresAt) >= 0) {
       LOGF("[dlna] subscription %s expired\n", s.sid);
+      if (notifying == &s) dropNotify();
       s.used = false;
     }
   }
@@ -745,145 +352,195 @@ uint8_t subscriptionCount() {
   return n;
 }
 
-/*
- * One NOTIFY, to one subscriber.
- *
- * Sent from loop() and at most one per pass, because a controller that has gone
- * away leaves a connect() to time out and doing four of those in a row would be
- * a visible stall. The result is not checked beyond "did it connect": UPnP
- * eventing is best-effort, and a controller that missed a NOTIFY re-reads the
- * state with GetTransportInfo anyway.
- */
+// One outbound socket at a time. EINPROGRESS is polled from loop(), so a
+// sleeping controller cannot hold up a new Play or a DFPlayer command.
+ControlSocket notifyClient;
+int notifyFd = -1;
+uint32_t notifyDeadline;
+Subscription *notifying;
+
+void dropNotify() {
+  if (notifyFd >= 0) close(notifyFd);
+  notifyFd = -1;
+  notifying = nullptr;
+}
+
+bool callbackAddress(const char *callback, sockaddr_in &target) {
+  if (strncasecmp(callback, "http://", 7) != 0) return false;
+  const char *host = callback + 7;
+  const char *path = strchr(host, '/');
+  const char *end = path ? path : host + strlen(host);
+  const char *colon = (const char *)memchr(host, ':', end - host);
+  char address[16];
+  const size_t size = (colon ? colon : end) - host;
+  if (!size || size >= sizeof(address)) return false;
+  memcpy(address, host, size);
+  address[size] = '\0';
+  char *portEnd = nullptr;
+  const long cbPort = colon ? strtol(colon + 1, &portEnd, 10) : 80;
+  if (cbPort < 1 || cbPort > 65535 || (colon && portEnd != end)) return false;
+  target = {};
+  target.sin_family = AF_INET;
+  target.sin_port = htons((uint16_t)cbPort);
+  if (inet_pton(AF_INET, address, &target.sin_addr) != 1) return false;
+  return true;
+}
+
 void sendNotify(Subscription &s) {
-  if (!scratchAcquire()) return;
-  s.notifyPending = false;
-
-  // Parse "http://host:port/path" out of the callback.
-  const char *p = s.callback;
-  if (strncasecmp(p, "http://", 7) != 0) return;
-  p += 7;
-  char host[64];
-  uint16_t cbPort = 80;
-  const char *slash = strchr(p, '/');
-  const char *colon = strchr(p, ':');
-  const char *hostEnd = slash;
-  if (colon && (!slash || colon < slash)) {
-    hostEnd = colon;
-    cbPort = (uint16_t)atoi(colon + 1);
-    if (!cbPort) cbPort = 80;
+  if (notifyFd < 0) {
+    s.notifyPending = false;
+    sockaddr_in target;
+    if (!callbackAddress(s.callback, target)) return;
+    notifyFd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (notifyFd < 0) return;
+    if (fcntl(notifyFd, F_SETFL, O_NONBLOCK) < 0) {
+      dropNotify();
+      return;
+    }
+    notifying = &s;
+    notifyDeadline = millis() + 500;
+    if (connect(notifyFd, (sockaddr *)&target, sizeof(target)) < 0 &&
+        errno != EINPROGRESS) {
+      dropNotify();
+    }
+    return;
   }
-  size_t hostLen = hostEnd ? (size_t)(hostEnd - p) : strlen(p);
-  if (hostLen >= sizeof(host)) return;
-  memcpy(host, p, hostLen);
-  host[hostLen] = '\0';
-  const char *path = slash ? slash : "/";
 
-  char *inner = scr.xml;
-  char *escaped = scr.args;
-  if (s.avTransport) {
-    /*
-     * The URI is escaped twice on the way out, and that is correct rather than
-     * a mistake: once to be XML inside the LastChange document, and once more
-     * because the whole LastChange document is itself carried as the text value
-     * of an element. Getting this wrong is why a controller shows an empty
-     * "now playing" next to audio it can hear.
-     */
-    char *uri = scr.uri;
-    xmlEscape(uri, SCR_URI, currentUri);
-    snprintf(inner, SCR_XML,
-             "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/AVT/\">"
-             "<InstanceID val=\"0\">"
-             "<TransportState val=\"%s\"/>"
-             "<CurrentTrackURI val=\"%s\"/>"
-             "<AVTransportURI val=\"%s\"/>"
-             "<CurrentTrackDuration val=\"0:00:00\"/>"
-             "<CurrentPlayMode val=\"NORMAL\"/>"
-             "<NumberOfTracks val=\"%d\"/>"
-             "<CurrentTrack val=\"%d\"/>"
-             "</InstanceID></Event>",
-             transportName(currentTransport()), uri, uri,
-             currentUri[0] ? 1 : 0, currentUri[0] ? 1 : 0);
+  if (!s.used || (int32_t)(millis() - notifyDeadline) >= 0) {
+    dropNotify();
+    return;
+  }
+  fd_set writable;
+  FD_ZERO(&writable);
+  FD_SET(notifyFd, &writable);
+  timeval timeout{};
+  if (select(notifyFd + 1, nullptr, &writable, nullptr, &timeout) <= 0) return;
+  int error = 0;
+  socklen_t errorSize = sizeof(error);
+  if (getsockopt(notifyFd, SOL_SOCKET, SO_ERROR, &error, &errorSize) < 0 ||
+      error) {
+    dropNotify();
+    return;
+  }
+
+  const char *host = s.callback + 7;
+  const char *path = strchr(host, '/');
+  const size_t hostLen = path ? (size_t)(path - host) : strlen(host);
+  char event[sizeof(SINK_PROTOCOL_INFO) + 260];
+  const char *uri = "";
+  constexpr char prefix[] =
+      "<?xml version=\"1.0\"?><e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\">";
+  const char *beforeUri = "";
+  const char *betweenUris = "";
+  const char *afterUri = "";
+  int eventLen = -1;
+  switch (s.service) {
+    case EVENT_TRANSPORT:
+      uri = currentUri;
+      eventLen = snprintf(event, sizeof(event),
+          "<e:property><LastChange>"
+          "&lt;Event xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/AVT/&quot;&gt;"
+          "&lt;InstanceID val=&quot;0&quot;&gt;"
+          "&lt;TransportState val=&quot;%s&quot;/&gt;"
+          "&lt;CurrentTrack val=&quot;%d&quot;/&gt;"
+          "&lt;NumberOfTracks val=&quot;%d&quot;/&gt;",
+          transportName(currentTransport()), currentUri[0] ? 1 : 0,
+          currentUri[0] ? 1 : 0);
+      beforeUri = "&lt;CurrentTrackURI val=&quot;";
+      betweenUris = "&quot;/&gt;&lt;AVTransportURI val=&quot;";
+      afterUri = "&quot;/&gt;&lt;/InstanceID&gt;&lt;/Event&gt;</LastChange></e:property>";
+      break;
+    case EVENT_RENDERING:
+      eventLen = snprintf(event, sizeof(event),
+          "<e:property><LastChange>"
+          "&lt;Event xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/RCS/&quot;&gt;"
+          "&lt;InstanceID val=&quot;0&quot;&gt;"
+          "&lt;Volume channel=&quot;Master&quot; val=&quot;%u&quot;/&gt;"
+          "&lt;Mute channel=&quot;Master&quot; val=&quot;%d&quot;/&gt;"
+          "&lt;/InstanceID&gt;&lt;/Event&gt;</LastChange></e:property>",
+          (unsigned)toUpnpVolume(net_radio_volume()), muted ? 1 : 0);
+      break;
+    case EVENT_CONNECTION:
+      eventLen = snprintf(event, sizeof(event),
+          "<e:property><SourceProtocolInfo/></e:property>"
+          "<e:property><SinkProtocolInfo>%s</SinkProtocolInfo></e:property>"
+          "<e:property><CurrentConnectionIDs>0</CurrentConnectionIDs></e:property>",
+          SINK_PROTOCOL_INFO);
+      break;
+  }
+  if (eventLen < 0 || (size_t)eventLen >= sizeof(event)) {
+    dropNotify();
+    return;
+  }
+  constexpr char suffix[] = "</e:propertyset>";
+  const size_t contentLen = sizeof(prefix) + sizeof(suffix) - 2 + eventLen +
+      strlen(beforeUri) + strlen(betweenUris) + strlen(afterUri) +
+      2 * escapedLength(uri, true);
+  char header[416];
+  const int len = snprintf(header, sizeof(header),
+      "NOTIFY %s HTTP/1.1\r\nHOST: %.*s\r\nCONTENT-TYPE: text/xml; charset=\"utf-8\"\r\n"
+      "NT: upnp:event\r\nNTS: upnp:propchange\r\nSID: %s\r\nSEQ: %u\r\n"
+      "CONTENT-LENGTH: %u\r\nConnection: close\r\n\r\n",
+      path ? path : "/", (int)hostLen, host, s.sid, (unsigned)s.seq,
+      (unsigned)contentLen);
+  if (len <= 0 || (size_t)len >= sizeof(header)) {
+    dropNotify();
+    return;
+  }
+  notifyClient.set(notifyFd);
+  notifyFd = -1;
+  notifying = nullptr;
+  writeDeadline = millis() + 40;
+  if (writeResponse(notifyClient, header, len) && writeResponse(notifyClient, prefix) &&
+      writeResponse(notifyClient, event, eventLen) && writeResponse(notifyClient, beforeUri) &&
+      writeEscaped(notifyClient, uri, true) && writeResponse(notifyClient, betweenUris) &&
+      writeEscaped(notifyClient, uri, true) && writeResponse(notifyClient, afterUri) &&
+      writeResponse(notifyClient, suffix)) {
+    s.seq = s.seq == UINT32_MAX ? 1 : s.seq + 1;
+    notifyDeadline = millis() + 500;
   } else {
-    snprintf(inner, SCR_XML,
-             "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/RCS/\">"
-             "<InstanceID val=\"0\">"
-             "<Volume channel=\"Master\" val=\"%u\"/>"
-             "<Mute channel=\"Master\" val=\"%d\"/>"
-             "</InstanceID></Event>",
-             (unsigned)toUpnpVolume(net_radio_volume()), muted ? 1 : 0);
+    notifyClient.stop();
   }
-  xmlEscape(escaped, SCR_ARGS, inner);
-
-  char *body = scr.out;
-  const int bodyLen = snprintf(
-      body, SCR_OUT,
-      "<?xml version=\"1.0\"?>"
-      "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\">"
-      "<e:property><LastChange>%s</LastChange></e:property>"
-      "</e:propertyset>",
-      escaped);
-  if (bodyLen <= 0) return;
-
-  NetworkClient client;
-  // Milliseconds, not seconds: NetworkClient has no setTimeout() of its own on
-  // this core, so setTimeout() is Stream's per-read timeout. The connect has
-  // its own, and it is short on purpose: a LAN connect completes in tens of
-  // milliseconds, and a controller that has gone away -- or a phone that is
-  // resetting inbound connections while it dozes, which the stall detector
-  // caught costing 3 s for two subscriptions -- costs loop() at most this much.
-  client.setConnectionTimeout(500);
-  client.setTimeout(200);
-  if (!client.connect(host, cbPort)) return;
-  client.printf(
-      "NOTIFY %s HTTP/1.1\r\nHOST: %s:%u\r\nCONTENT-TYPE: text/xml; "
-      "charset=\"utf-8\"\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: "
-      "%s\r\nSEQ: %u\r\nCONTENT-LENGTH: %d\r\nConnection: close\r\n\r\n",
-      path, host, (unsigned)cbPort, s.sid, (unsigned)s.seq++, bodyLen);
-  client.write((const uint8_t *)body, (size_t)bodyLen);
-  // Not stop(): the controller answers 200 OK and hangs up, and letting it go
-  // first keeps this end out of TIME-WAIT. See the connection table.
-  parkClient(client, /*serve=*/false);
 }
 
 /// Something a subscriber cares about changed. Flags them; loop() does the
 /// sending, one at a time.
 void markChanged() {
   for (auto &s : subs)
-    if (s.used) s.notifyPending = true;
+    if (s.used && s.service != EVENT_CONNECTION) s.notifyPending = true;
 }
 
 // ============================================================ HTTP plumbing ==
 
-struct Request {
-  char method[16];
-  char path[96];
-  char soapAction[96];
-  char sid[42];
-  char callback[120];
-  char userAgent[40];
-  size_t contentLength;
-};
+bool sendHeaders(ControlSocket &client, int code, const char *contentType,
+                 size_t len, const char *extra = nullptr) {
+  char header[480];
+  const int size = snprintf(header, sizeof(header),
+      "HTTP/1.1 %d %s\r\n%s%s%sCONTENT-LENGTH: %u\r\nSERVER: %s\r\n"
+      "EXT:\r\nConnection: %s\r\n%s\r\n",
+      code, code == 200 ? "OK" : code == 404 ? "Not Found" : "Error",
+      contentType ? "CONTENT-TYPE: " : "", contentType ? contentType : "",
+      contentType ? "\r\n" : "", (unsigned)len, serverHeader,
+      closeResponse ? "close" : "keep-alive", extra ? extra : "");
+  return size > 0 && (size_t)size < sizeof(header) &&
+         writeResponse(client, header, size);
+}
 
-void sendResponse(NetworkClient &client, int code, const char *contentType,
-                  const char *body, const char *extraHeaders = nullptr) {
+void sendResponse(ControlSocket &client, int code, const char *contentType,
+                  const char *body, const char *extra = nullptr) {
   const size_t len = body ? strlen(body) : 0;
-  client.printf("HTTP/1.1 %d %s\r\n", code,
-                code == 200 ? "OK" : (code == 404 ? "Not Found" : "Error"));
-  if (contentType) client.printf("CONTENT-TYPE: %s\r\n", contentType);
-  client.printf("CONTENT-LENGTH: %u\r\n", (unsigned)len);
-  client.printf("SERVER: %s\r\n", serverHeader);
-  client.print("EXT:\r\nConnection: keep-alive\r\n");
-  if (extraHeaders) client.print(extraHeaders);
-  client.print("\r\n");
-  if (len) client.write((const uint8_t *)body, len);
+  if (sendHeaders(client, code, contentType, len, extra) && len && !headOnly)
+    writeResponse(client, body, len);
 }
 
 /// A SOAP fault, in the shape a controller expects. `code` is a UPnP error
 /// number: 402 invalid args, 701 transition not available, 714 unsupported
 /// media, 501 action failed.
-void sendSoapFault(NetworkClient &client, int code, const char *reason) {
-  char *body = scr.out;
-  snprintf(body, SCR_OUT,
+void sendSoapFault(ControlSocket &client, int code, const char *reason) {
+  Buffer response(RESPONSE_BYTES);
+  char *body = response.data;
+  if (!body) { sendResponse(client, 503, nullptr, nullptr); return; }
+  snprintf(body, RESPONSE_BYTES,
            "<?xml version=\"1.0\"?>"
            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
            "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
@@ -896,27 +553,38 @@ void sendSoapFault(NetworkClient &client, int code, const char *reason) {
   sendResponse(client, 500, "text/xml; charset=\"utf-8\"", body);
 }
 
-void sendSoapOk(NetworkClient &client, const char *service, const char *action,
-                const char *args) {
-  char *body = scr.out;
-  snprintf(body, SCR_OUT,
-           "<?xml version=\"1.0\"?>"
-           "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
-           "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
-           "<s:Body><u:%sResponse xmlns:u=\"urn:schemas-upnp-org:service:%s:1\">"
-           "%s</u:%sResponse></s:Body></s:Envelope>",
-           action, service, args ? args : "", action);
-  sendResponse(client, 200, "text/xml; charset=\"utf-8\"", body);
+void sendSoapOk(ControlSocket &client, const char *service, const char *action,
+                const char *args, const char *uri = "", const char *after = "") {
+  char start[340];
+  char end[100];
+  const int startLen = snprintf(start, sizeof(start),
+      "<?xml version=\"1.0\"?>"
+      "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+      "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+      "<s:Body><u:%sResponse xmlns:u=\"urn:schemas-upnp-org:service:%s:1\">",
+      action, service);
+  const int endLen = snprintf(end, sizeof(end),
+      "</u:%sResponse></s:Body></s:Envelope>", action);
+  const size_t total = startLen + endLen + strlen(args) + escapedLength(uri) + strlen(after);
+  if (sendHeaders(client, 200, "text/xml; charset=\"utf-8\"", total)) {
+    writeResponse(client, start, startLen);
+    writeResponse(client, args);
+    writeEscaped(client, uri);
+    writeResponse(client, after);
+    writeResponse(client, end, endLen);
+  }
 }
 
 // ================================================================== XML ======
 
-void serveDeviceDescription(NetworkClient &client) {
-  char *name = scr.args;
-  xmlEscape(name, SCR_ARGS, friendlyName);
-  char *body = scr.out;
+void serveDeviceDescription(ControlSocket &client) {
+  char name[sizeof(friendlyName) * 6 + 1];
+  xmlEscape(name, sizeof(name), friendlyName);
+  Buffer response(RESPONSE_BYTES);
+  char *body = response.data;
+  if (!body) { sendResponse(client, 503, nullptr, nullptr); return; }
   snprintf(
-      body, SCR_OUT,
+      body, RESPONSE_BYTES,
       "<?xml version=\"1.0\"?>"
       "<root xmlns=\"urn:schemas-upnp-org:device-1-0\" "
       "xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">"
@@ -972,23 +640,21 @@ const char SCPD_HEAD[] PROGMEM =
     "<specVersion><major>1</major><minor>0</minor></specVersion><actionList>";
 const char SCPD_TAIL[] PROGMEM = "</serviceStateTable></scpd>";
 
-void serveScpd(NetworkClient &client, const char *actions,
+void serveScpd(ControlSocket &client, const char *actions,
                const char *variables) {
   // Streamed in three pieces rather than assembled: the AVTransport document is
   // larger than any buffer this file should be holding on the stack.
   const size_t total = strlen_P(SCPD_HEAD) + strlen(actions) +
                        strlen("</actionList><serviceStateTable>") +
                        strlen(variables) + strlen_P(SCPD_TAIL);
-  client.print("HTTP/1.1 200 OK\r\n");
-  client.print("CONTENT-TYPE: text/xml; charset=\"utf-8\"\r\n");
-  client.printf("CONTENT-LENGTH: %u\r\n", (unsigned)total);
-  client.printf("SERVER: %s\r\n", serverHeader);
-  client.print("Connection: keep-alive\r\n\r\n");
-  client.print(FPSTR(SCPD_HEAD));
-  client.print(actions);
-  client.print("</actionList><serviceStateTable>");
-  client.print(variables);
-  client.print(FPSTR(SCPD_TAIL));
+  if (sendHeaders(client, 200, "text/xml; charset=\"utf-8\"", total) &&
+      !headOnly) {
+    writeResponse(client, SCPD_HEAD);
+    writeResponse(client, actions);
+    writeResponse(client, "</actionList><serviceStateTable>");
+    writeResponse(client, variables);
+    writeResponse(client, SCPD_TAIL);
+  }
 }
 
 #define ACT(name, args) "<action><name>" name "</name>" args "</action>"
@@ -1008,6 +674,9 @@ const char AVT_ACTIONS[] PROGMEM =
         ARGS(ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
                  ARG("CurrentURI", "in", "AVTransportURI")
                      ARG("CurrentURIMetaData", "in", "AVTransportURIMetaData")))
+    ACT("GetCurrentTransportActions",
+        ARGS(ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
+             ARG("Actions", "out", "CurrentTransportActions")))
     ACT("GetTransportInfo",
         ARGS(ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")
                  ARG("CurrentTransportState", "out", "TransportState")
@@ -1049,7 +718,7 @@ const char AVT_ACTIONS[] PROGMEM =
     ACT("Stop", ARGS(ARG("InstanceID", "in", "A_ARG_TYPE_InstanceID")));
 
 const char AVT_VARS[] PROGMEM =
-    EVAR("LastChange", "string") VAR("A_ARG_TYPE_InstanceID", "ui4")
+    EVAR("LastChange", "string") VAR("CurrentTransportActions", "string") VAR("A_ARG_TYPE_InstanceID", "ui4")
         VAR("TransportState", "string") VAR("TransportStatus", "string")
             VAR("TransportPlaySpeed", "string") VAR("AVTransportURI", "string")
                 VAR("AVTransportURIMetaData", "string")
@@ -1127,50 +796,46 @@ const char CM_VARS[] PROGMEM =
  * reads it then offers FLAC, sends it, and the speaker fails after the fact.
  * This list is short and true.
  */
-const char SINK_PROTOCOL_INFO[] PROGMEM =
-    "http-get:*:audio/mpeg:*,"
-    "http-get:*:audio/mp3:*,"
-    "http-get:*:audio/x-mpeg:*,"
-    "http-get:*:audio/mpeg3:*,"
-    "http-get:*:audio/aac:*,"
-    "http-get:*:audio/aacp:*,"
-    "http-get:*:audio/x-aac:*,"
-    "http-get:*:audio/mp4:*,"
-    "http-get:*:audio/x-scpls:*,"
-    "http-get:*:audio/mpegurl:*";
+
 
 // ================================================================== SOAP =====
 
-void handleAvTransport(NetworkClient &client, const char *action,
-                       const char *body) {
+void handleAvTransport(ControlSocket &client, const char *action,
+                       char *body) {
   if (strcmp(action, "SetAVTransportURI") == 0) {
-    char uri[DLNA_URI_MAX];
-    if (!xmlValue(body, "CurrentURI", uri, sizeof(uri)) || !uri[0]) {
+    // Read the title before moving the URI over the SOAP envelope.
+    char title[DLNA_TITLE_MAX] = "";
+    const char *metadata = strstr(body, "CurrentURIMetaData");
+    if (metadata) {
+      char meta[768];
+      bool cdata = false;
+      if (xmlValue(body, "CurrentURIMetaData", meta, sizeof(meta), true, &cdata)) {
+        if (!cdata) xmlUnescape(meta);
+        if (xmlValue(meta, "title", title, sizeof(title))) xmlUnescape(title);
+      }
+    }
+    // Reuse the request body as the extraction buffer. Its encoded form may
+    // use up to six bytes per character, so apply the URL limit after decoding.
+    char *uri = body;
+    bool cdata = false;
+    if (!xmlValue(body, "CurrentURI", uri, strlen(body) + 1, false, &cdata) || !uri[0]) {
       sendSoapFault(client, 402, "Invalid Args");
       return;
     }
-    xmlUnescape(uri);
+    if (!cdata) xmlUnescape(uri);
     if (!uriAcceptable(uri)) {
-      LOGF("[dlna] refusing URI: %.80s\n", uri);
+      LOGLN("[dlna] refusing an unsupported media URI");
       // 714 is "illegal MIME-type" in the AVTransport table, and is the closest
       // the specification has to "I cannot fetch that".
       sendSoapFault(client, 714,
                     "Only plain http:// media without credentials is supported");
       return;
     }
+    if (strcmp(currentUri, uri) != 0) net_radio_stop_cast();
     copyString(currentUri, sizeof(currentUri), uri);
 
-    // The title, if the controller sent DIDL-Lite metadata. Not invented when
-    // it did not: the dashboard would rather show the host than a guess.
-    char *meta = scr.xml;
-    currentTitle[0] = '\0';
-    if (xmlValue(body, "CurrentURIMetaData", meta, SCR_XML) && meta[0]) {
-      xmlUnescape(meta);
-      char title[DLNA_TITLE_MAX];
-      if (xmlValue(meta, "title", title, sizeof(title)))
-        copyString(currentTitle, sizeof(currentTitle), title);
-    }
-    LOGF("[dlna] SetAVTransportURI %.60s (%s)\n", currentUri,
+    copyString(currentTitle, sizeof(currentTitle), title);
+    LOGF("[dlna] SetAVTransportURI (%u bytes, %s)\n", (unsigned)strlen(currentUri),
          currentTitle[0] ? currentTitle : "no title");
     sendSoapOk(client, "AVTransport", "SetAVTransportURI", "");
     markChanged();
@@ -1192,7 +857,7 @@ void handleAvTransport(NetworkClient &client, const char *action,
   }
 
   if (strcmp(action, "Stop") == 0) {
-    net_radio_stop();
+    net_radio_stop_cast();
     sendSoapOk(client, "AVTransport", "Stop", "");
     markChanged();
     return;
@@ -1207,19 +872,20 @@ void handleAvTransport(NetworkClient &client, const char *action,
      * server timeout instead. Answering PAUSED_PLAYBACK and then behaving like
      * a stop is the version of this that makes a controller's progress bar lie.
      */
-    net_radio_stop();
+    net_radio_stop_cast();
     sendSoapOk(client, "AVTransport", "Pause", "");
     markChanged();
     return;
   }
 
   if (strcmp(action, "GetTransportInfo") == 0) {
-    char *args = scr.args;
-    snprintf(args, SCR_ARGS,
+    char args[180];
+    snprintf(args, sizeof(args),
              "<CurrentTransportState>%s</CurrentTransportState>"
-             "<CurrentTransportStatus>OK</CurrentTransportStatus>"
+             "<CurrentTransportStatus>%s</CurrentTransportStatus>"
              "<CurrentSpeed>1</CurrentSpeed>",
-             transportName(currentTransport()));
+             transportName(currentTransport()),
+             net_radio_cast_state(currentUri) == RADIO_ERROR ? "ERROR_OCCURRED" : "OK");
     sendSoapOk(client, "AVTransport", "GetTransportInfo", args);
     return;
   }
@@ -1238,35 +904,41 @@ void handleAvTransport(NetworkClient &client, const char *action,
     RadioStatus r;
     net_radio_snapshot(&r);
     uint32_t elapsed = 0;
-    if (r.state == RADIO_PLAYING && r.playingSince)
+    if (currentTransport() == DLNA_PLAYING && r.playingSince)
       elapsed = (millis() - r.playingSince) / 1000;
     char rel[16];
     formatDuration(rel, sizeof(rel), elapsed);
-    char *uri = scr.uri;
-    xmlEscape(uri, SCR_URI, currentUri);
-    char *args = scr.args;
-    snprintf(args, SCR_ARGS,
-             "<Track>%d</Track><TrackDuration>0:00:00</TrackDuration>"
-             "<TrackMetaData></TrackMetaData><TrackURI>%s</TrackURI>"
-             "<RelTime>%s</RelTime><AbsTime>NOT_IMPLEMENTED</AbsTime>"
-             "<RelCount>2147483647</RelCount><AbsCount>2147483647</AbsCount>",
-             currentUri[0] ? 1 : 0, uri, rel);
-    sendSoapOk(client, "AVTransport", "GetPositionInfo", args);
+    const char *prefix = currentUri[0] ?
+        "<Track>1</Track>" : "<Track>0</Track>";
+    char first[128];
+    char last[200];
+    snprintf(first, sizeof(first),
+        "%s<TrackDuration>0:00:00</TrackDuration>"
+        "<TrackMetaData></TrackMetaData><TrackURI>", prefix);
+    snprintf(last, sizeof(last),
+        "</TrackURI><RelTime>%s</RelTime><AbsTime>NOT_IMPLEMENTED</AbsTime>"
+        "<RelCount>2147483647</RelCount><AbsCount>2147483647</AbsCount>", rel);
+    sendSoapOk(client, "AVTransport", "GetPositionInfo", first, currentUri, last);
     return;
   }
 
   if (strcmp(action, "GetMediaInfo") == 0) {
-    char *uri = scr.uri;
-    xmlEscape(uri, SCR_URI, currentUri);
-    char *args = scr.args;
-    snprintf(args, SCR_ARGS,
-             "<NrTracks>%d</NrTracks><MediaDuration>0:00:00</MediaDuration>"
-             "<CurrentURI>%s</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>"
-             "<NextURI></NextURI><NextURIMetaData></NextURIMetaData>"
-             "<PlayMedium>NETWORK</PlayMedium><RecordMedium>NOT_IMPLEMENTED"
-             "</RecordMedium><WriteStatus>NOT_IMPLEMENTED</WriteStatus>",
-             currentUri[0] ? 1 : 0, uri);
-    sendSoapOk(client, "AVTransport", "GetMediaInfo", args);
+    sendSoapOk(client, "AVTransport", "GetMediaInfo",
+        currentUri[0] ?
+            "<NrTracks>1</NrTracks><MediaDuration>0:00:00</MediaDuration><CurrentURI>" :
+            "<NrTracks>0</NrTracks><MediaDuration>0:00:00</MediaDuration><CurrentURI>",
+        currentUri, "</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>"
+        "<NextURI></NextURI><NextURIMetaData></NextURIMetaData>"
+        "<PlayMedium>NETWORK</PlayMedium><RecordMedium>NOT_IMPLEMENTED"
+        "</RecordMedium><WriteStatus>NOT_IMPLEMENTED</WriteStatus>");
+    return;
+  }
+
+  if (strcmp(action, "GetCurrentTransportActions") == 0) {
+    const char *args = !currentUri[0] ? "<Actions/>" :
+        currentTransport() == DLNA_PLAYING ? "<Actions>Stop,Pause</Actions>" :
+                                             "<Actions>Play,Stop</Actions>";
+    sendSoapOk(client, "AVTransport", action, args);
     return;
   }
 
@@ -1296,7 +968,7 @@ void handleAvTransport(NetworkClient &client, const char *action,
   sendSoapFault(client, 701, "Not supported by this renderer");
 }
 
-void handleRenderingControl(NetworkClient &client, const char *action,
+void handleRenderingControl(ControlSocket &client, const char *action,
                             const char *body) {
   if (strcmp(action, "GetVolume") == 0) {
     char args[64];
@@ -1345,10 +1017,10 @@ void handleRenderingControl(NetworkClient &client, const char *action,
   sendSoapFault(client, 701, "Not supported by this renderer");
 }
 
-void handleConnectionManager(NetworkClient &client, const char *action) {
+void handleConnectionManager(ControlSocket &client, const char *action) {
   if (strcmp(action, "GetProtocolInfo") == 0) {
-    char *args = scr.args;
-    snprintf(args, SCR_ARGS, "<Source></Source><Sink>%s</Sink>",
+    char args[sizeof(SINK_PROTOCOL_INFO) + 32];
+    snprintf(args, sizeof(args), "<Source></Source><Sink>%s</Sink>",
              (const char *)FPSTR(SINK_PROTOCOL_INFO));
     sendSoapOk(client, "ConnectionManager", "GetProtocolInfo", args);
     return;
@@ -1372,14 +1044,14 @@ void handleConnectionManager(NetworkClient &client, const char *action) {
 
 // ============================================================== eventing =====
 
-void handleSubscribe(NetworkClient &client, const Request &req,
-                     bool avTransport) {
+void handleSubscribe(ControlSocket &client, const Request &req,
+                     EventService service) {
   char extra[140];
 
   // A renewal carries SID and no CALLBACK.
   if (req.sid[0]) {
     for (auto &s : subs) {
-      if (s.used && strcmp(s.sid, req.sid) == 0) {
+      if (s.used && s.service == service && strcmp(s.sid, req.sid) == 0) {
         s.expiresAt = millis() + SUBSCRIPTION_SECS * 1000UL;
         snprintf(extra, sizeof(extra), "SID: %s\r\nTIMEOUT: Second-%u\r\n",
                  s.sid, (unsigned)SUBSCRIPTION_SECS);
@@ -1393,7 +1065,8 @@ void handleSubscribe(NetworkClient &client, const Request &req,
     return;
   }
 
-  if (!req.callback[0]) {
+  sockaddr_in callback;
+  if (!callbackAddress(req.callback, callback)) {
     sendResponse(client, 412, nullptr, "");
     return;
   }
@@ -1414,7 +1087,7 @@ void handleSubscribe(NetworkClient &client, const Request &req,
   }
 
   slot->used = true;
-  slot->avTransport = avTransport;
+  slot->service = service;
   slot->seq = 0;
   slot->expiresAt = millis() + SUBSCRIPTION_SECS * 1000UL;
   copyString(slot->callback, sizeof(slot->callback), req.callback);
@@ -1429,13 +1102,13 @@ void handleSubscribe(NetworkClient &client, const Request &req,
   // The specification wants an initial event with the complete current state,
   // so a controller knows what it has subscribed to without asking.
   slot->notifyPending = true;
-  LOGF("[dlna] subscribed %s -> %s\n", avTransport ? "AVTransport" : "Rendering",
-       slot->callback);
+  LOGF("[dlna] subscribed %s -> %s\n", req.path, slot->callback);
 }
 
-void handleUnsubscribe(NetworkClient &client, const Request &req) {
+void handleUnsubscribe(ControlSocket &client, const Request &req) {
   for (auto &s : subs) {
     if (s.used && strcmp(s.sid, req.sid) == 0) {
+      if (notifying == &s) dropNotify();
       s.used = false;
       sendResponse(client, 200, nullptr, "");
       return;
@@ -1446,143 +1119,21 @@ void handleUnsubscribe(NetworkClient &client, const Request &req) {
 
 // ================================================================ requests ===
 
-/// Reads one request. Returns false when it did not arrive intact in time, in
-/// which case the caller simply closes: this is a LAN protocol and a controller
-/// that half-sent a request will send another.
-bool readRequest(NetworkClient &client, Request &req, char *body,
-                 size_t bodySize) {
-  memset(&req, 0, sizeof(req));
-  body[0] = '\0';
-
-  const uint32_t deadline = millis() + REQUEST_TIMEOUT_MS;
-  /*
-   * The one large local left in this file, deliberately. 512 bytes is live only
-   * inside this function, a header line has to land somewhere before its name
-   * is known, and putting it in the shared scratch would alias the body buffer
-   * being filled a few lines below.
-   */
-  char line[REQUEST_LINE_MAX];
-
-  // Request line.
-  size_t len = client.readBytesUntil('\n', line, sizeof(line) - 1);
-  if (!len) return false;
-  line[len] = '\0';
-  char *sp = strchr(line, ' ');
-  if (!sp) return false;
-  *sp = '\0';
-  copyString(req.method, sizeof(req.method), line);
-  char *pathStart = sp + 1;
-  char *sp2 = strchr(pathStart, ' ');
-  if (sp2) *sp2 = '\0';
-  copyString(req.path, sizeof(req.path), pathStart);
-
-  // Headers.
-  while (millis() < deadline) {
-    len = client.readBytesUntil('\n', line, sizeof(line) - 1);
-    if (!len) break;
-    line[len] = '\0';
-    if (len && line[len - 1] == '\r') line[len - 1] = '\0';
-    if (!line[0]) break;  // end of headers
-
-    char *colon = strchr(line, ':');
-    if (!colon) continue;
-    *colon = '\0';
-    char *value = colon + 1;
-    while (*value == ' ') value++;
-
-    if (strcasecmp(line, "CONTENT-LENGTH") == 0) {
-      req.contentLength = (size_t)atoi(value);
-    } else if (strcasecmp(line, "SOAPACTION") == 0) {
-      copyString(req.soapAction, sizeof(req.soapAction), value);
-    } else if (strcasecmp(line, "SID") == 0) {
-      copyString(req.sid, sizeof(req.sid), value);
-    } else if (strcasecmp(line, "CALLBACK") == 0) {
-      // "<http://host:port/path>" -- one or more, and we keep the first.
-      char *lt = strchr(value, '<');
-      char *gt = lt ? strchr(lt, '>') : nullptr;
-      if (lt && gt) {
-        *gt = '\0';
-        copyString(req.callback, sizeof(req.callback), lt + 1);
-      }
-    } else if (strcasecmp(line, "USER-AGENT") == 0) {
-      copyString(req.userAgent, sizeof(req.userAgent), value);
-    }
-  }
-
-  if (req.contentLength) {
-    /*
-     * Keep what fits, drain the rest.
-     *
-     * This used to refuse a body larger than the buffer, and on a board where
-     * the buffer is 2 kB that would have turned a NAS's three-kilobyte
-     * DIDL-Lite blob into "this controller cannot play anything here". What is
-     * actually wanted out of the body -- see REQUEST_BODY_MAX -- is in the
-     * first argument either way.
-     *
-     * The overflow still has to come off the socket: this is HTTP/1.1 with the
-     * connection kept open, so bytes left unread are the front of the next
-     * request. They are read into `line`, which is finished with by now, and
-     * thrown away.
-     */
-    const size_t keep = req.contentLength < bodySize ? req.contentLength
-                                                     : bodySize - 1;
-    size_t got = 0;
-    while (got < keep && millis() < deadline) {
-      const int n = client.read((uint8_t *)body + got, keep - got);
-      if (n > 0) got += (size_t)n;
-      else delay(1);
-    }
-    body[got] = '\0';
-
-    size_t drop = req.contentLength - got;
-    if (drop) {
-      LOGF("[dlna] body truncated: kept %u of %u bytes\n", (unsigned)got,
-           (unsigned)req.contentLength);
-    }
-    while (drop && millis() < deadline) {
-      const size_t want = drop < sizeof(line) ? drop : sizeof(line);
-      const int n = client.read((uint8_t *)line, want);
-      if (n > 0) drop -= (size_t)n;
-      else delay(1);
-    }
-  }
-  return true;
-}
-
-/// The action name out of a SOAPACTION header: "urn:...:service:1#ActionName".
 const char *soapActionName(const char *header) {
   const char *hash = strrchr(header, '#');
   if (!hash) return "";
   static char name[64];
   copyString(name, sizeof(name), hash + 1);
-  const size_t n = strlen(name);
-  if (n && name[n - 1] == '"') name[n - 1] = '\0';
+  size_t n = strlen(name);
+  while (n && (isspace((unsigned char)name[n - 1]) || name[n - 1] == '"'))
+    name[--n] = '\0';
   return name;
 }
 
-/*
- * One request on an open connection, served. Used for a connection that has
- * just been accepted and for one that was parked and has spoken again. The
- * connection is left open on return unless the request did not parse, in
- * which case it is closed here and the caller sees connected() false.
- */
-void serveRequest(NetworkClient &client) {
-  heap_guard_mark("dlna: serving a control request");
-  // No working block, no answer. The connection is left open and the
-  // controller's retry lands on a later pass; see scratchAcquire().
-  if (!scratchAcquire()) return;
-  // Milliseconds: this is Stream's per-read timeout, not a socket option (the
-  // previous value here was 1, believed to be seconds, so a header split across
-  // two segments was cut off after a millisecond). The deadline inside
-  // readRequest() bounds the request as a whole.
-  client.setTimeout(100);
-
-  Request req;
-  char *body = scr.body;
-  if (!readRequest(client, req, body, REQUEST_BODY_MAX)) {
-    client.stop();
-    return;
-  }
+void serveRequest(ControlSocket &client, const Request &req, char *body) {
+  writeDeadline = millis() + 80;
+  headOnly = strcmp(req.method, "HEAD") == 0;
+  closeResponse = req.close;
 
   if (req.userAgent[0]) copyString(controllerName, sizeof(controllerName),
                                    req.userAgent);
@@ -1616,8 +1167,9 @@ void serveRequest(NetworkClient &client) {
       sendResponse(client, 404, "text/plain", "no such service");
     }
   } else if (strcmp(req.method, "SUBSCRIBE") == 0) {
-    if (strcmp(req.path, "/evt/avt") == 0) handleSubscribe(client, req, true);
-    else if (strcmp(req.path, "/evt/rc") == 0) handleSubscribe(client, req, false);
+    if (strcmp(req.path, "/evt/avt") == 0) handleSubscribe(client, req, EVENT_TRANSPORT);
+    else if (strcmp(req.path, "/evt/rc") == 0) handleSubscribe(client, req, EVENT_RENDERING);
+    else if (strcmp(req.path, "/evt/cm") == 0) handleSubscribe(client, req, EVENT_CONNECTION);
     else sendResponse(client, 412, nullptr, "");
   } else if (strcmp(req.method, "UNSUBSCRIBE") == 0) {
     handleUnsubscribe(client, req);
@@ -1625,24 +1177,180 @@ void serveRequest(NetworkClient &client) {
     sendResponse(client, 404, "text/plain", "not found");
   }
 
-  client.flush();
 }
 
-/// Accepts one new connection per pass and serves its first request; it is
-/// then parked for whatever the controller sends next.
+void finishRequest(bool valid) {
+  Parked &slot = *input.slot;
+  if (valid) {
+    char empty[] = "";
+    serveRequest(slot.client, input.req, input.body ? input.body : empty);
+  } else if (slot.client.fd() >= 0) {
+    writeDeadline = millis() + 20;
+    headOnly = false;
+    closeResponse = true;
+    sendResponse(slot.client, 400, nullptr, nullptr);
+  }
+  if (!valid || input.req.close) slot.client.stop();
+  slot.deadline = millis() + IDLE_MS;
+  resetRequest();
+}
+
+void readRequest() {
+  Parked &slot = *input.slot;
+  if ((int32_t)(millis() - slot.deadline) >= 0) {
+    slot.client.stop();
+    resetRequest();
+    return;
+  }
+
+  // Peek once to find where headers end. Consume only those bytes so the
+  // body's first byte (or a pipelined request) remains on the socket.
+  char bytes[512];
+  if (!input.headersDone) {
+    const int n = recv(slot.client.fd(), bytes, sizeof(bytes), MSG_DONTWAIT | MSG_PEEK);
+    if (n <= 0) {
+      if (n == 0 || !wouldBlock()) { slot.client.stop(); resetRequest(); }
+      return;
+    }
+    int used = 0;
+    while (used < n && !input.headersDone) {
+      const char c = bytes[used++];
+      if (++input.headersRead > 4096 ||
+          input.lineUsed == sizeof(input.line) - 1 || c == '\0') {
+        finishRequest(false);
+        return;
+      }
+      if (c != '\n') {
+        input.line[input.lineUsed++] = c;
+        continue;
+      }
+      if (input.lineUsed && input.line[input.lineUsed - 1] == '\r') input.lineUsed--;
+      input.line[input.lineUsed] = '\0';
+      input.lineUsed = 0;
+      if (input.req.method[0] && input.line[0] == '\0') input.headersDone = true;
+      else if (!processLine(input.req, input.line)) { finishRequest(false); return; }
+    }
+    if (recv(slot.client.fd(), bytes, used, MSG_DONTWAIT) != used) {
+      slot.client.stop();
+      resetRequest();
+      return;
+    }
+    if (!input.headersDone) return;
+
+    const char *action = soapActionName(input.req.soapAction);
+    if (input.req.contentLength && (strcmp(action, "SetAVTransportURI") == 0 ||
+        strcmp(action, "SetVolume") == 0 || strcmp(action, "SetMute") == 0)) {
+      input.bodyKeep = min(input.req.contentLength, REQUEST_BODY_MAX - 1);
+      input.body = (char *)board_alloc(input.bodyKeep + 1, true);
+      if (!input.body) {
+        writeDeadline = millis() + 20;
+        headOnly = false;
+        closeResponse = true;
+        sendResponse(slot.client, 503, nullptr, nullptr);
+        slot.client.stop();
+        resetRequest();
+        return;
+      }
+      input.body[input.bodyKeep] = '\0';
+    }
+    if (input.req.expectContinue && input.req.contentLength) {
+      writeDeadline = millis() + 20;
+      if (!writeResponse(slot.client, "HTTP/1.1 100 Continue\r\n\r\n")) {
+        resetRequest();
+        return;
+      }
+    }
+  }
+
+  size_t budget = 2048;
+  while (input.bodyRead < input.req.contentLength && budget) {
+    const bool keep = input.bodyRead < input.bodyKeep;
+    const size_t left = (keep ? input.bodyKeep : input.req.contentLength) - input.bodyRead;
+    char *dest = keep ? input.body + input.bodyRead : bytes;
+    const size_t want = min(budget, min(left, keep ? budget : sizeof(bytes)));
+    const int n = recv(slot.client.fd(), dest, want, MSG_DONTWAIT);
+    if (n <= 0) {
+      if (n == 0 || !wouldBlock()) { slot.client.stop(); resetRequest(); }
+      return;
+    }
+    input.bodyRead += n;
+    budget -= n;
+  }
+  if (input.bodyRead == input.req.contentLength) finishRequest(true);
+}
+
 void serviceHttp() {
-  NetworkClient client = http->accept();
-  if (!client) return;
-  serveRequest(client);
-  parkClient(client, /*serve=*/true);
+  const uint32_t now = millis();
+  for (size_t i = 0; i < PARKED_MAX; i++) {
+    Parked &slot = parked[(nextClient + i) % PARKED_MAX];
+    if (slot.client.fd() < 0 || &slot == input.slot) continue;
+    char byte;
+    const int n = recv(slot.client.fd(), &byte, 1, MSG_DONTWAIT | MSG_PEEK);
+    if (n == 0 || (n < 0 && !wouldBlock()) ||
+        (int32_t)(now - slot.deadline) >= 0) {
+      slot.client.stop();
+    } else if (n > 0 && !input.slot) {
+      input = HttpInput{};
+      input.slot = &slot;
+      slot.deadline = now + REQUEST_TIMEOUT_MS;
+      nextClient = (nextClient + i + 1) % PARKED_MAX;
+      break;
+    }
+  }
+  for (auto &slot : parked) {
+    if (slot.client.fd() >= 0) continue;
+    const int fd = accept(http, nullptr, nullptr);
+    if (fd >= 0) {
+      int noDelay = 1;
+      setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
+      slot.client.set(fd);
+      slot.deadline = now + IDLE_MS;
+    }
+    break;
+  }
+  if (input.slot) readRequest();
 }
 
 // ==================================================================== SSDP ===
 
-void ssdpSend(const char *payload, const IPAddress &to, uint16_t toPort) {
-  ssdp.beginPacket(to, toPort);
-  ssdp.write((const uint8_t *)payload, strlen(payload));
-  ssdp.endPacket();
+bool httpBegin() {
+  http = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (http < 0) return false;
+  sockaddr_in local{};
+  local.sin_family = AF_INET;
+  local.sin_port = htons(port);
+  local.sin_addr.s_addr = (uint32_t)advertisedIp;
+  int reuse = 1;
+  return setsockopt(http, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0 &&
+         fcntl(http, F_SETFL, O_NONBLOCK) == 0 &&
+         bind(http, (sockaddr *)&local, sizeof(local)) == 0 &&
+         listen(http, PARKED_MAX) == 0;
+}
+
+bool ssdpBegin() {
+  ssdp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (ssdp < 0) return false;
+  int reuse = 1;
+  sockaddr_in local{};
+  local.sin_family = AF_INET;
+  local.sin_port = htons(SSDP_PORT);
+  ip_mreq group{};
+  inet_pton(AF_INET, SSDP_MULTICAST, &group.imr_multiaddr);
+  group.imr_interface.s_addr = (uint32_t)advertisedIp;
+  if (setsockopt(ssdp, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0 &&
+      bind(ssdp, (sockaddr *)&local, sizeof(local)) == 0 &&
+      setsockopt(ssdp, IPPROTO_IP, IP_MULTICAST_IF, &group.imr_interface,
+                 sizeof(group.imr_interface)) == 0 &&
+      setsockopt(ssdp, IPPROTO_IP, IP_ADD_MEMBERSHIP, &group, sizeof(group)) == 0)
+    return true;
+  close(ssdp);
+  ssdp = -1;
+  return false;
+}
+
+void ssdpSend(const char *payload, const sockaddr_in &to) {
+  sendto(ssdp, payload, strlen(payload), MSG_DONTWAIT,
+         (const sockaddr *)&to, sizeof(to));
 }
 
 /// The three identities every UPnP device answers to, plus the two services a
@@ -1658,27 +1366,21 @@ const char *SEARCH_TARGETS[] = {
 /// Queues one answer. Drops it if the queue is full, which is the right
 /// failure: a controller that got no reply searches again in a moment, and a
 /// queue that grows without bound is a worse problem than a missed discovery.
-void ssdpQueue(const char *st, const IPAddress &to, uint16_t toPort,
-               uint32_t dueAt) {
+void ssdpQueue(const char *st, const sockaddr_in &to, uint32_t dueAt) {
   for (auto &p : pending) {
-    if (p.used) continue;
-    p.used = true;
-    p.to = to;
-    p.port = toPort;
-    p.dueAt = dueAt;
-    copyString(p.st, sizeof(p.st), st);
+    if (p.st) continue;
+    p = {st, to, dueAt};
     return;
   }
 }
 
-void ssdpRespond(const char *st, const IPAddress &to, uint16_t toPort) {
-  if (!scratchAcquire()) return;
+void ssdpRespond(const char *st, const sockaddr_in &to) {
   char usn[110];
   if (strcmp(st, uuid) == 0) snprintf(usn, sizeof(usn), "%s", uuid);
   else snprintf(usn, sizeof(usn), "%s::%s", uuid, st);
 
-  char *payload = scr.ssdp;
-  snprintf(payload, SCR_SSDP,
+  char payload[SSDP_BYTES];
+  snprintf(payload, sizeof(payload),
            "HTTP/1.1 200 OK\r\n"
            "CACHE-CONTROL: max-age=%u\r\n"
            "EXT:\r\n"
@@ -1688,15 +1390,16 @@ void ssdpRespond(const char *st, const IPAddress &to, uint16_t toPort) {
            "USN: %s\r\n"
            "\r\n",
            (unsigned)SSDP_MAX_AGE, location, serverHeader, st, usn);
-  ssdpSend(payload, to, toPort);
+  ssdpSend(payload, to);
 }
 
 void announce(bool alive) {
-  if (!scratchAcquire()) return;
-  IPAddress group;
-  group.fromString(SSDP_MULTICAST);
+  sockaddr_in group{};
+  group.sin_family = AF_INET;
+  group.sin_port = htons(SSDP_PORT);
+  inet_pton(AF_INET, SSDP_MULTICAST, &group.sin_addr);
   char usn[110];
-  char *payload = scr.ssdp;
+  char payload[SSDP_BYTES];
   const char *nts = alive ? "alive" : "byebye";
 
   const char *nts_targets[] = {uuid, "upnp:rootdevice",
@@ -1707,7 +1410,7 @@ void announce(bool alive) {
   for (const char *nt : nts_targets) {
     if (strcmp(nt, uuid) == 0) snprintf(usn, sizeof(usn), "%s", uuid);
     else snprintf(usn, sizeof(usn), "%s::%s", uuid, nt);
-    snprintf(payload, SCR_SSDP,
+    snprintf(payload, sizeof(payload),
              "NOTIFY * HTTP/1.1\r\n"
              "HOST: %s:%u\r\n"
              "CACHE-CONTROL: max-age=%u\r\n"
@@ -1719,7 +1422,7 @@ void announce(bool alive) {
              "\r\n",
              SSDP_MULTICAST, (unsigned)SSDP_PORT, (unsigned)SSDP_MAX_AGE,
              location, serverHeader, nt, nts, usn);
-    ssdpSend(payload, group, SSDP_PORT);
+    ssdpSend(payload, group);
     // A burst of six datagrams back to back is exactly what a cheap switch
     // drops half of, and a lost alive is a renderer that never appears.
     delay(2);
@@ -1727,12 +1430,11 @@ void announce(bool alive) {
 }
 
 void serviceSsdp() {
-  const int size = ssdp.parsePacket();
-  if (size <= 0) return;
-  if (!scratchAcquire()) return;
-
-  char *packet = scr.ssdp;
-  const int len = ssdp.read((uint8_t *)packet, SCR_SSDP - 1);
+  char packet[SSDP_BYTES];
+  sockaddr_in from{};
+  socklen_t fromLen = sizeof(from);
+  const int len = recvfrom(ssdp, packet, sizeof(packet) - 1, MSG_DONTWAIT,
+                           (sockaddr *)&from, &fromLen);
   if (len <= 0) return;
   packet[len] = '\0';
 
@@ -1741,19 +1443,18 @@ void serviceSsdp() {
   // Pull ST and MX out of the search.
   char st[80] = "";
   uint32_t mx = 1;
-  for (char *line = strtok(packet, "\r\n"); line; line = strtok(nullptr, "\r\n")) {
+  char *save;
+  for (char *line = strtok_r(packet, "\r\n", &save); line;
+       line = strtok_r(nullptr, "\r\n", &save)) {
     if (strncasecmp(line, "ST:", 3) == 0) {
       char *v = line + 3;
       while (*v == ' ') v++;
       copyString(st, sizeof(st), v);
     } else if (strncasecmp(line, "MX:", 3) == 0) {
-      mx = (uint32_t)atoi(line + 3);
+      mx = (uint32_t)min(strtoul(line + 3, nullptr, 10), 5UL);
     }
   }
   if (!st[0]) return;
-
-  const IPAddress from = ssdp.remoteIP();
-  const uint16_t fromPort = ssdp.remotePort();
 
   /*
    * The random wait the specification asks for, capped.
@@ -1762,28 +1463,27 @@ void serviceSsdp() {
    * millisecond. With one renderer that is not a real risk, so the cap keeps
    * discovery feeling immediate while still not being zero.
    */
-  uint32_t waitMs = mx ? (esp_random() % (mx * 1000)) : 0;
-  if (waitMs > SSDP_MX_CAP_MS) waitMs = SSDP_MX_CAP_MS;
+  uint32_t waitMs = mx ? (esp_random() % min(mx * 1000, SSDP_MX_CAP_MS)) : 0;
   const uint32_t dueAt = millis() + waitMs;
 
   if (strcmp(st, "ssdp:all") == 0) {
-    ssdpQueue(uuid, from, fromPort, dueAt);
+    ssdpQueue(uuid, from, dueAt);
     // Spread the six a few milliseconds apart. Sent back to back they are one
     // burst at one switch port, and a switch drops bursts.
     uint32_t stagger = dueAt;
     for (const char *target : SEARCH_TARGETS) {
       stagger += 8;
-      ssdpQueue(target, from, fromPort, stagger);
+      ssdpQueue(target, from, stagger);
     }
     return;
   }
   if (strcmp(st, uuid) == 0) {
-    ssdpQueue(uuid, from, fromPort, dueAt);
+    ssdpQueue(uuid, from, dueAt);
     return;
   }
   for (const char *target : SEARCH_TARGETS) {
     if (strcmp(st, target) == 0) {
-      ssdpQueue(target, from, fromPort, dueAt);
+      ssdpQueue(target, from, dueAt);
       return;
     }
   }
@@ -1793,9 +1493,9 @@ void serviceSsdp() {
 void servicePending() {
   const uint32_t now = millis();
   for (auto &p : pending) {
-    if (!p.used || (int32_t)(now - p.dueAt) < 0) continue;
-    p.used = false;
-    ssdpRespond(p.st, p.to, p.port);
+    if (!p.st || (int32_t)(now - p.dueAt) < 0) continue;
+    ssdpRespond(p.st, p.to);
+    p.st = nullptr;
     // One per pass. Six datagrams in one loop iteration is the burst the
     // stagger above exists to avoid.
     return;
@@ -1808,54 +1508,21 @@ void servicePending() {
 
 bool dlna_begin() {
   if (running) return true;
-  if (!enabled) return false;
-  if (WiFi.status() != WL_CONNECTED) return false;
-
+  if (!enabled || !net_radio_running() || WiFi.status() != WL_CONNECTED)
+    return false;
+  advertisedIp = WiFi.localIP();
+  if (!advertisedIp) return false;
   buildIdentity();
 
-  /*
-   * Hold the working block, or prove it can be had and give it back. See the
-   * note on scratchPersistent: external RAM keeps it, internal RAM lends it.
-   * Either way a renderer that could never allocate it fails here, at the one
-   * point where "no renderer this boot" is still a clean answer.
-   */
-  scratchPersistent = board_can(BOARD_CAP_PSRAM);
-  if (!scratchAcquire()) {
-    LOGLN("[dlna] no memory for the renderer's working buffers");
+  if (!httpBegin() || !ssdpBegin()) {
+    if (http >= 0) close(http);
+    http = -1;
+    LOGLN("[dlna] could not start HTTP or join the SSDP multicast group");
     return false;
   }
-  scratchRelease();
-
-  http = new (std::nothrow) NetworkServer(port);
-  if (!http) {
-    LOGLN("[dlna] no memory for the renderer's HTTP server");
-    scratchPersistent = false;
-    scratchRelease();
-    return false;
-  }
-  http->begin();
-  http->setNoDelay(true);
-
-  IPAddress group;
-  group.fromString(SSDP_MULTICAST);
-  if (!ssdp.beginMulticast(group, SSDP_PORT)) {
-    LOGLN("[dlna] could not join the SSDP multicast group");
-    http->end();
-    delete http;
-    http = nullptr;
-    scratchPersistent = false;
-    scratchRelease();
-    return false;
-  }
-
-  LOGF("[ledger] renderer scratch is %u bytes; heap now %u free, %u block\n",
-       (unsigned)scratchBytes(), (unsigned)ESP.getFreeHeap(),
-       (unsigned)ESP.getMaxAllocHeap());
-
   running = true;
   memset(subs, 0, sizeof(subs));
   announce(true);
-  scratchRelease();
   nextAlive = millis() + SSDP_ALIVE_MS;
   LOGF("[dlna] renderer up: %s on port %u, %s\n", friendlyName, (unsigned)port,
        location);
@@ -1864,24 +1531,25 @@ bool dlna_begin() {
 
 void dlna_stop() {
   if (!running) return;
-  announce(false);
+  if (WiFi.status() == WL_CONNECTED && WiFi.localIP() == advertisedIp)
+    announce(false);
   for (auto &s : subs) s.used = false;
-  for (auto &p : pending) p.used = false;
+  for (auto &p : pending) p.st = nullptr;
   dropParked();
-  ssdp.stop();
-  if (http) {
-    http->end();
-    delete http;
-    http = nullptr;
-  }
-  scratchPersistent = false;  // whatever the policy was, let go of it now
-  scratchRelease();
+  dropNotify();
+  notifyClient.stop();
+  close(ssdp);
+  ssdp = -1;
+  close(http);
+  http = -1;
   running = false;
   LOGLN("[dlna] renderer stopped");
 }
 
 void dlna_loop() {
   if (management_update_busy()) { dlna_stop(); return; }
+  if (running && (WiFi.status() != WL_CONNECTED || WiFi.localIP() != advertisedIp))
+    dlna_stop();
   if (!running) {
     // Come up as soon as the station has an address, without anything else
     // having to know when that happened -- and no more than once every five
@@ -1899,7 +1567,6 @@ void dlna_loop() {
   serviceSsdp();
   servicePending();
   serviceHttp();
-  serviceParked();
   expireSubscriptions();
 
   // Re-announce before controllers' caches expire, or they quietly forget us.
@@ -1916,27 +1583,33 @@ void dlna_loop() {
    * physical buttons, has to reach the controller or its display goes stale.
    * Polling the radio's state here is what turns those into events.
    */
-  const DlnaTransport t = currentTransport();
-  const uint8_t v = toUpnpVolume(net_radio_volume());
-  if (t != lastTransport || v != lastVolume) {
-    lastTransport = t;
-    lastVolume = v;
-    markChanged();
-  }
-
-  // One NOTIFY per pass. A controller that has gone away costs a connect()
-  // timeout, and four of those in a row would be a visible stall.
-  for (auto &s : subs) {
-    if (s.used && s.notifyPending) {
-      sendNotify(s);
-      break;
+  if (subscriptionCount()) {
+    const DlnaTransport t = currentTransport();
+    const uint8_t v = toUpnpVolume(net_radio_volume());
+    const bool unmutedOutsideDlna = muted && net_radio_volume() != 0;
+    if (unmutedOutsideDlna) muted = false;
+    if (t != lastTransport || v != lastVolume || unmutedOutsideDlna) {
+      lastTransport = t;
+      lastVolume = v;
+      markChanged();
     }
   }
 
-  // Everything above shares one working block and none of it is re-entrant, so
-  // this is the one place it is given back -- after the last reader, once per
-  // pass. On a board that holds it for the renderer's life this does nothing.
-  scratchRelease();
+  if (notifyClient.fd() >= 0) {
+    char reply[96];
+    const int n = recv(notifyClient.fd(), reply, sizeof(reply), MSG_DONTWAIT);
+    if (n == 0 || (n < 0 && !wouldBlock()) ||
+        (int32_t)(now - notifyDeadline) >= 0) notifyClient.stop();
+  } else if (notifying) {
+    sendNotify(*notifying);
+  } else {
+    for (auto &s : subs) {
+      if (s.used && s.notifyPending) {
+        sendNotify(s);
+        break;
+      }
+    }
+  }
 }
 
 bool dlna_running() { return running; }
@@ -1964,7 +1637,10 @@ void dlna_set_enabled(bool on) {
   if (enabled == on) return;
   enabled = on;
   nextStartAttempt = millis();  // asking for it is a fresh start, not a retry
-  if (!on) dlna_stop();
+  if (!on) {
+    dlna_stop();
+    net_radio_stop_cast();
+  }
   // Coming up is dlna_loop()'s job: it waits for the station, which may not
   // have an address yet when this is called from a settings save.
 }
@@ -2001,12 +1677,8 @@ bool dlna_command(const char *line) {
   if (s.controller[0]) LOGF("[dlna] last controller: %s\n", s.controller);
   LOGF("[dlna] %u subscription(s), %u actions served\n",
        (unsigned)s.subscriptions, (unsigned)s.requests);
-  LOGF("[dlna] working buffers %u bytes in %u pieces, %s%s\n",
-       (unsigned)scratchBytes(),
-       (unsigned)(sizeof(SCRATCH_REGIONS) / sizeof(SCRATCH_REGIONS[0])),
-       scratchPersistent ? "held for the renderer's life (external RAM)"
-                         : "taken per pass (internal RAM)",
-       scratchDenied ? " -- and has been refused at least once" : "");
+  LOGF("[dlna] request body cap %u bytes, %u HTTP connections\n",
+       (unsigned)REQUEST_BODY_MAX, (unsigned)PARKED_MAX);
   LOGLN("[dlna] usage: dlna | dlna on | dlna off");
   return true;
 }

@@ -12,6 +12,7 @@ cases.extend(['char tiny[3]={1,1,1};text_arabic_visual("abc",tiny,2);assert(tiny
 arabic=out/'text_arabic_cases.cpp';arabic.write_text('\n'.join(cases),encoding='utf-8')
 for name,sources,flags in [
     ('encoded_history',['tests/encoded_history.cpp'],[]),
+    ('dlna_request',['tests/dlna_request.cpp'],[]),
     ('text_arabic',[str(arabic),'src/text_arabic.cpp'],[]),
     ('audio_eq',['tests/audio_eq.cpp','src/audio_eq.cpp'],['-DSERIAL_LOG=0','-Itests/host']),
     ('button_menu',['tests/button_menu.cpp'],[]),

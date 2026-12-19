@@ -202,6 +202,8 @@ void net_radio_loop();
 /// True while audio is actually reaching the DAC, so the melodies and the
 /// announcements know the channel is taken. This is what main.cpp's dac_busy()
 /// consults for the network path.
+RadioState net_radio_cast_state(const char *uri = nullptr);
+void net_radio_stop_cast();
 bool net_radio_active();
 
 /*
@@ -229,7 +231,7 @@ bool net_radio_play_station(uint8_t index);
 
 /// Plays a URL that is not in the list -- the dashboard's "try this address"
 /// box. The station index in the status becomes -1.
-bool net_radio_play_url(const char *url, const char *name);
+bool net_radio_play_url(const char *url, const char *name, bool cast = false);
 
 /// Stops, and remembers that stopping is what was wanted, so the reconnect
 /// logic does not immediately undo it.
@@ -339,6 +341,8 @@ bool net_radio_command(const char *line);
 inline bool net_radio_begin(void *) { return false; }
 inline bool net_radio_running() { return false; }
 inline void net_radio_loop() {}
+inline RadioState net_radio_cast_state(const char * = nullptr) { return RADIO_IDLE; }
+inline void net_radio_stop_cast() {}
 inline bool net_radio_active() { return false; }
 inline bool net_radio_owns_dac() { return false; }
 inline void net_radio_snapshot(RadioStatus *out) {
@@ -348,7 +352,7 @@ inline void net_radio_snapshot(RadioStatus *out) {
   out->station = -1;
 }
 inline bool net_radio_play_station(uint8_t) { return false; }
-inline bool net_radio_play_url(const char *, const char *) { return false; }
+inline bool net_radio_play_url(const char *, const char * = nullptr, bool = false) { return false; }
 inline void net_radio_stop() {}
 inline void net_radio_update_pause(bool) {}
 inline bool net_radio_update_ready() { return true; }

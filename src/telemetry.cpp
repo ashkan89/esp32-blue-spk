@@ -8,6 +8,7 @@
 
 #include "audio_probe.h"
 #include "battery.h"
+#include "board_caps.h"
 #include "power.h"
 
 namespace {
@@ -99,14 +100,17 @@ void fill(TelemetrySample *out) {
 }  // namespace
 
 bool telemetry_begin() {
+  if (ring) return true;
   lastUptimeMs = millis();
-  ring = (TelemetrySample *)calloc(TELEMETRY_SAMPLES, sizeof(TelemetrySample));
+  const size_t bytes = TELEMETRY_SAMPLES * sizeof(TelemetrySample);
+  ring = (TelemetrySample *)board_alloc(bytes, true);
   if (!ring) {
     LOGLN("[telemetry] no room for the history ring; the dashboard "
                    "graphs will be empty this boot");
     return false;
   }
 
+  memset(ring, 0, bytes);
   prefsOk = prefs.begin("telemetry", false);
   if (prefsOk) {
     runtimeBase = prefs.getULong("runtime", 0);

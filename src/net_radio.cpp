@@ -4,6 +4,7 @@
 #include "net_radio.h"
 
 #include "heap_guard.h"
+#include "http_chunk.h"
 
 // Radio is enabled on both supported boards. Only WROVER uses PSRAM history.
 // CAP_NET_RADIO retains a compile-time stub option for custom hardware builds.
@@ -12,6 +13,9 @@
 #include <Arduino.h>
 #include <NetworkClientSecure.h>
 #include <new>
+#include <memory>
+#include <lwip/sockets.h>
+#include <limits.h>
 #include <atomic>
 #include <Preferences.h>
 #include <WiFi.h>
@@ -340,9 +344,10 @@ RadioStatus status;
 /// are separate so that a request can be made from any task without waiting for
 /// the current connection to notice.
 struct Request {
-  volatile bool changed;
-  volatile bool play;
+  std::atomic<bool> changed;
+  std::atomic<bool> play;
   int8_t station;
+  bool cast;
   char url[RADIO_PLAY_URL_MAX];
   char name[RADIO_NAME_MAX];
 };
@@ -435,21 +440,18 @@ bool arenaAcquire(size_t ringWant) {
   // and nothing above it -- INTERNAL_RESERVE sees to that -- so this parameter
   // IS the ring there. On a WROVER the floor is never reached and the ring
   // comes out of external RAM at RING_BYTES_PSRAM, unchanged.
-  const size_t floor = ringWant + fixed;
-  const size_t budget = board_buffer_budget(RING_BYTES_PSRAM + fixed, floor);
+  const bool external = board_can(BOARD_CAP_PSRAM);
+  const size_t floor = (external ? RING_BYTES_MIN : RING_BYTES_FLOOR) + fixed;
+  size_t budget = external ? board_buffer_budget(RING_BYTES_PSRAM + fixed, floor)
+                           : ringWant + fixed;
   if (!budget) return false;
-
-  arena = (uint8_t *)board_alloc(budget, /*allow_internal=*/true);
-  if (!arena) {
-    // The budget said it would fit and the allocator disagreed, which means
-    // something took the block in between. Fall back to the floor rather than
-    // failing the stream: a small ring plays, and no ring does not.
-    arenaBytes = floor;
-    arena = (uint8_t *)board_alloc(arenaBytes, /*allow_internal=*/true);
-    if (!arena) return false;
-  } else {
-    arenaBytes = budget;
+  arena = (uint8_t *)board_alloc(budget, !external);
+  if (!arena && budget > floor) {
+    budget = floor;
+    arena = (uint8_t *)board_alloc(budget, !external);
   }
+  if (!arena) return false;
+  arenaBytes = budget;
 
   arenaInPsram = board_ptr_in_psram(arena);
   ringBytes = arenaBytes - fixed;
@@ -746,6 +748,8 @@ class RadioOutput : public AudioOutput {
     fadeIn();
   }
   void fadeIn() { fadeRemaining = fadeTotal = (lastRate ? lastRate : 44100) / 25; }
+  void clearEmission() { emitted = false; }
+  bool hasEmitted() const { return emitted; }
 
  private:
   /// Frames of the mono-to-stereo scratch buffer. Small on purpose: this is
@@ -755,6 +759,7 @@ class RadioOutput : public AudioOutput {
   uint16_t channels = 2;
   uint32_t lastRate = 0;
   uint32_t fadeRemaining = 0, fadeTotal = 1;
+  bool emitted = false;
 
   void emit(int16_t *frames, size_t count) {
     // Volume first, so the equaliser's soft knee is the last thing in the chain
@@ -775,7 +780,7 @@ class RadioOutput : public AudioOutput {
       frames[2*i+1] = (int32_t)frames[2*i+1] * gain / fadeTotal;
     }
     audio_probe_feed((const Frame *)frames, (uint16_t)count);
-    i2s->write((const uint8_t *)frames, count * 4);
+    if (i2s->write((const uint8_t *)frames, count * 4)) emitted = true;
   }
 };
 
@@ -942,14 +947,259 @@ bool wantsAac(const char *contentType, const char *url) {
   if (contentType && (containsCI(contentType, "aac") || containsCI(contentType, "mp4a"))) {
     return true;
   }
-  if (url) {
-    const char *dot = strrchr(url, '.');
-    if (dot && (strncasecmp(dot, ".aac", 4) == 0 || strncasecmp(dot, ".m4a", 4) == 0)) {
-      return true;
-    }
-  }
-  return false;
+  if (containsCI(contentType, "audio/mpeg") || containsCI(contentType, "audio/mp3"))
+    return false;
+  const char *query = strpbrk(url, "?#");
+  const size_t len = query ? (size_t)(query - url) : strlen(url);
+  return len >= 4 && strncasecmp(url + len - 4, ".aac", 4) == 0;
 }
+
+// AudioTools' URLStream deletes its internally owned clients before the
+// HttpRequest member's destructor runs. Use caller-owned clients and bounded
+// redirects so the request can safely shut down and TLS uses our verifier.
+class RadioUrlStream : public URLStream {
+ public:
+  void configure(NetworkClient &plain, std::unique_ptr<NetworkClientSecure> &tls,
+                 bool allowTls) {
+    this->plain = &plain;
+    this->tls = &tls;
+    this->allowTls = allowTls;
+  }
+
+  bool begin(const char *uri, const char *accept = nullptr,
+             MethodID action = GET, const char * = "",
+             const char * = "") override {
+    endClient = nullptr;
+    char target[RADIO_PLAY_URL_MAX];
+    copyString(target, sizeof(target), uri);
+    request.setTimeout(CONNECT_TIMEOUT_MS);
+    lastHttpCode = 0;
+    for (unsigned redirects = 0; redirects <= 4 && !requestChanged(); redirects++) {
+      const bool secure = urlIsSecure(target);
+      // The upstream parser treats port 443 as TLS even with an http URL.
+      // For this player the scheme alone chooses the transport.
+      memcpy(target, secure ? "https://" : "http://", secure ? 8 : 7);
+      url.setUrl(target);
+      if (!url.host()[0] || url.port() <= 0 || url.port() > 65535) return false;
+      NetworkClient *client = plain;
+      if (secure) {
+        if (!allowTls) return false;
+        if (!*tls) {
+          tls->reset(new (std::nothrow) NetworkClientSecure());
+          if (!*tls) return false;
+          if (product_verified_tls()) {
+            extern const uint8_t bundleStart[] asm("_binary_x509_crt_bundle_start");
+            extern const uint8_t bundleEnd[] asm("_binary_x509_crt_bundle_end");
+            (*tls)->setCACertBundle(bundleStart, (size_t)(bundleEnd - bundleStart));
+          } else {
+            (*tls)->setInsecure();
+          }
+          (*tls)->setHandshakeTimeout(CONNECT_TIMEOUT_MS / 1000 + 1);
+        }
+        client = tls->get();
+      }
+      endClient = client;
+      request.setClient(*client);
+      if (!client->connect(url.host(), (uint16_t)url.port(), CONNECT_TIMEOUT_MS))
+        return false;
+      auto &headers = request.header();
+      headers.setValues(action, url.path());
+      char authority[RADIO_PLAY_URL_MAX];
+      if (url.port() == (secure ? 443 : 80)) {
+        copyString(authority, sizeof(authority), url.host());
+      } else {
+        snprintf(authority, sizeof(authority), "%s:%d", url.host(), url.port());
+      }
+      headers.put("Host", authority);
+      headers.put("Connection", "close");
+      headers.put("User-Agent", "esp32-blue-spk");
+      headers.put("Accept-Encoding", "identity");
+      headers.put("Accept", accept);
+      headers.write(*client);
+      // AudioTools' line reader treats a TCP gap as the end of a line and
+      // can write outside its buffer after an oversized line. Read the
+      // bounded response headers here, retaining only fields playback uses.
+      if (!readHeaders()) return false;
+      const int code = lastHttpCode;
+      if (code == 200 || code == 206) {
+        chunked = request.reply().isChunked();
+        content_length = chunked ? 0 : request.contentLength();
+        total_read = 0;
+        active = true;
+        return true;
+      }
+      const char *location = request.getReplyHeader("Location");
+      if (code < 300 || code >= 400 || !location || !*location) return false;
+      int length;
+      if (urlLooksPlayable(location)) {
+        length = snprintf(target, sizeof(target), "%s", location);
+      } else if (location[0] == '/' && location[1] == '/') {
+        length = snprintf(target, sizeof(target), "%s:%s", url.protocol(), location);
+      } else if (location[0] == '/') {
+        length = snprintf(target, sizeof(target), "%s%s", url.urlRoot(), location);
+      } else if (!strstr(location, "://")) {
+        const char *path = url.path();
+        const char *query = strpbrk(path, "?#");
+        size_t dir = query ? (size_t)(query - path) : strlen(path);
+        while (dir && path[dir - 1] != '/') dir--;
+        length = snprintf(target, sizeof(target), "%s%.*s%s",
+                          url.urlRoot(), (int)dir, path, location);
+      } else {
+        return false;
+      }
+      if (length < 0 || (size_t)length >= sizeof(target)) return false;
+      // Keep the verification policy on the entire redirect chain.
+      if (secure && !urlIsSecure(target)) return false;
+      client->stop();
+      request.reply().clear();
+    }
+    return false;
+  }
+
+  operator bool() override { return active; }
+
+  int available() override {
+    if (!active) return 0;
+    if (!chunked) return endClient->available();
+    // At most one line (including extensions) per call, preserving a split
+    // delimiter without waiting for a future TCP segment.
+    for (size_t i = 0; i < 130 && chunk.needsFraming() && endClient->available(); i++) {
+      const int c = endClient->read();
+      if (c < 0) break;
+      chunk.delimiter((char)c);
+    }
+    const int ready = endClient->available();
+    return ready > 0 ? (int)min((size_t)ready, chunk.remaining()) : 0;
+  }
+
+  size_t readBytes(uint8_t *buffer, size_t len) override {
+    const int ready = available();
+    if (ready <= 0) return 0;
+    if (content_length > 0) {
+      const size_t left = total_read < content_length ? content_length - total_read : 0;
+      len = min(len, left);
+    }
+    if (!len) return 0;
+    const int n = endClient->read(buffer, min((size_t)ready, len));
+    if (n <= 0) return 0;
+    if (chunked) chunk.consume(n);
+    total_read += n;
+    return n;
+  }
+
+  bool bodyComplete() const { return chunked && chunk.finished(); }
+  bool framingError() const { return chunked && chunk.failed(); }
+  int httpCode() const { return lastHttpCode; }
+
+  bool peerClosed() {
+    if (!endClient || endClient->available() > 0) return false;
+    if (endClient != plain) return !endClient->connected();
+    if (plain->fd() < 0) return true;
+    char byte;
+    const int n = recv(plain->fd(), &byte, 1, MSG_DONTWAIT | MSG_PEEK);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+  }
+
+ private:
+  bool readHeaders() {
+    constexpr size_t MAX_HEADER_BYTES = 8192;
+    char line[512];
+    size_t used = 0;
+    size_t bytes = 0;
+    bool overflow = false;
+    bool statusLine = true;
+    const uint32_t started = millis();
+    auto &reply = request.reply();
+    reply.clear();
+    while (bytes < MAX_HEADER_BYTES && !requestChanged() &&
+           (uint32_t)(millis() - started) < CONNECT_TIMEOUT_MS) {
+      const int c = endClient->read();
+      if (c < 0) {
+        if (peerClosed()) return false;
+        vTaskDelay(1);
+        continue;
+      }
+      bytes++;
+      if (c == '\0') return false;
+      if (c != '\n') {
+        if (used < sizeof(line) - 1) line[used++] = (char)c;
+        else overflow = true;
+        continue;
+      }
+      if (used && line[used - 1] == '\r') used--;
+      line[used] = '\0';
+      used = 0;
+      if (statusLine) {
+        if (overflow || (strncmp(line, "HTTP/1.", 7) != 0 &&
+                         strncmp(line, "ICY ", 4) != 0)) return false;
+        const char *code = strchr(line, ' ');
+        if (!code) return false;
+        char *end;
+        lastHttpCode = strtol(code + 1, &end, 10);
+        if (lastHttpCode < 100 || lastHttpCode > 599 ||
+            (*end && *end != ' ')) return false;
+        statusLine = false;
+      } else if (!line[0]) {
+        if (lastHttpCode < 200 && lastHttpCode != 101) {
+          statusLine = true;
+          reply.clear();
+          continue;
+        }
+        return true;
+      } else {
+        char *value = strchr(line, ':');
+        if (!value) return false;
+        *value++ = '\0';
+        while (*value == ' ' || *value == '\t') value++;
+        char *end = value + strlen(value);
+        while (end > value && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+        if (strcasecmp(line, "Transfer-Encoding") == 0) {
+          if (overflow || strcasecmp(value, "chunked") != 0) return false;
+          reply.put("Transfer-Encoding", "chunked");
+        } else if (strcasecmp(line, "Content-Length") == 0) {
+          const long length = strtol(value, &end, 10);
+          if (overflow || end == value || *end || length < 0 || length == LONG_MAX)
+            return false;
+          reply.put("Content-Length", value);
+        } else if (strcasecmp(line, "Location") == 0) {
+          if (overflow) return false;
+          reply.put("Location", value);
+        } else if (!overflow && (strcasecmp(line, "Content-Type") == 0 ||
+                   strcasecmp(line, "icy-metaint") == 0 ||
+                   strcasecmp(line, "icy-br") == 0 ||
+                   strcasecmp(line, "icy-name") == 0 ||
+                   strcasecmp(line, "icy-description") == 0 ||
+                   strcasecmp(line, "icy-genre") == 0 ||
+                   strcasecmp(line, "icy-url") == 0)) {
+          reply.put(line, value);
+        }
+      }
+      overflow = false;
+    }
+    return false;
+  }
+
+  static bool requestChanged() { return ::request.changed.load(); }
+  NetworkClient *plain = nullptr;
+  std::unique_ptr<NetworkClientSecure> *tls = nullptr;
+  NetworkClient *endClient = nullptr;
+  bool allowTls = false;
+  bool chunked = false;
+  int lastHttpCode = 0;
+  HttpChunk chunk;
+};
+
+class RadioIcyStream : public ICYStreamT<RadioUrlStream> {
+ public:
+  RadioIcyStream(NetworkClient &plain, std::unique_ptr<NetworkClientSecure> &tls,
+                 bool allowTls) : ICYStreamT<RadioUrlStream>(READ_CHUNK) {
+    url.configure(plain, tls, allowTls);
+  }
+  bool peerClosed() { return url.peerClosed(); }
+  bool bodyComplete() const { return url.bodyComplete(); }
+  bool framingError() const { return url.framingError(); }
+  int httpCode() const { return url.httpCode(); }
+};
 
 /*
  * One connection, from the socket opening to the stream ending.
@@ -958,7 +1208,7 @@ bool wantsAac(const char *contentType, const char *url) {
  * owner pressed stop", which must not reconnect, from every other ending, which
  * must.
  */
-void runStream(const char *url, bool *stopped) {
+void runStream(const char *url, bool cast, bool *stopped, bool *terminal) {
   *stopped = false;
 
   /*
@@ -1062,90 +1312,25 @@ void runStream(const char *url, bool *stopped) {
     return;
   }
 
-  NetworkClientSecure *tls = nullptr;
-  ICYStream *stream = new (std::nothrow) ICYStream(READ_CHUNK);
+  NetworkClient plain;
+  std::unique_ptr<NetworkClientSecure> tls;
+  const bool allowTls = secure ||
+      (heap >= neededNow + STREAM_TLS_EXTRA && block >= STREAM_BLOCK_FLOOR);
+  // The clients outlive both the stream and its internal HTTP request.
+  std::unique_ptr<RadioIcyStream> stream(
+      new (std::nothrow) RadioIcyStream(plain, tls, allowTls));
   if (!stream) {
     setState(RADIO_ERROR, "Out of memory opening the stream");
     return;
   }
-  if (secure) {
-    tls = new (std::nothrow) NetworkClientSecure();
-    if (!tls) {
-      delete stream;
-      setState(RADIO_ERROR, "Out of memory for the TLS connection");
-      return;
-    }
-    // Verify station certificates by default. Legacy compatibility is an
-    // explicit owner setting; firmware updates always verify their server.
-    if (product_verified_tls()) {
-      extern const uint8_t bundleStart[] asm("_binary_x509_crt_bundle_start");
-      extern const uint8_t bundleEnd[] asm("_binary_x509_crt_bundle_end");
-      tls->setCACertBundle(bundleStart, (size_t)(bundleEnd - bundleStart));
-    } else tls->setInsecure();
-    stream->setClient(*tls);
-  }
-
   metaTitle[0] = metaName[0] = metaGenre[0] = 0;
   metaDirty = false;
   stream->setMetadataCallback(onMetadata);
-  /*
-   * The user agent, set through the library's own accessor rather than pushed
-   * into the request header before begin().
-   *
-   * Both end up sending the same line -- HttpRequest::processBegin() does
-   * put(USER_AGENT, agent), and agent defaults to nullptr, which is why one has
-   * to be supplied at all: without it no User-Agent is sent, and some Shoutcast
-   * servers answer that with a redirect or a refusal.
-   *
-   * The difference is when the header list is touched. addRequestHeader()
-   * mutates it before begin() has set the client up; setAgent() only stores a
-   * pointer and lets the library add the line inside its own sequence. That is
-   * the intended path, and it removes the one thing this firmware did to the
-   * request header out of order -- which matters because the fault being chased
-   * here is a null entry in exactly that list.
-   */
-  stream->httpRequest().setAgent("esp32-blue-spk");
-
-  /*
-   * The HTTP header line buffers, sized before the library touches them.
-   *
-   * This is the fix for the heap corruption that took the WROVER down every
-   * time a controller pressed Play, and it deserves precision, because three
-   * different-looking panics were chased before the heap guard caught the
-   * write in the act.
-   *
-   * HttpHeader (arduino-audio-tools v1.2.5, HttpHeader.h) declares the buffer
-   * it composes and parses header lines in as
-   *
-   *     Vector<char> temp_buffer{HTTP_MAX_LEN};
-   *
-   * meaning to reserve 1024 bytes. On ESP32 the library defines
-   * USE_INITIALIZER_LIST, which gives Vector an initializer_list constructor,
-   * and C++ list-initialisation picks that constructor whenever it is viable.
-   * So {1024} is a list of ONE char -- 1024 narrowed to 0; the library
-   * silences -Wnarrowing in AudioToolsConfig.h, which is the only reason it
-   * compiles -- and temp_buffer is one byte long. Every header line the
-   * library writes ("Accept: audio/mpeg", "Accept-Encoding: identity", ...)
-   * and every line it reads back from the server ("Accept-Ranges: bytes",
-   * "Content-Type: audio/mpeg", ...) then goes through a 1-byte heap block
-   * into whatever the allocator placed after it.
-   *
-   * That is exactly the text the guard found in the smashed canaries
-   * (0x70656363 = "ccep", 0x69647561 = "audi", 0x706d2f6f = "o/mp"), and it
-   * is why the damage landed on a List<HttpHeaderLine*> node once, on
-   * loopTask's stack canary once and on a TCP PCB once: it hit whichever
-   * block happened to be next. It is also why the station-from-the-dashboard
-   * test crashed identically -- the request the library composes is the same
-   * for every URL.
-   *
-   * HttpHeader::resize() is public and grows the Vector properly. It is called
-   * on both headers every time, because a new ICYStream is built per stream
-   * and its Vectors are freshly (mis)constructed with it. This is a workaround
-   * for a library defect, not a tuning knob: it must stay while the pinned
-   * library declares the buffer with braces.
-   */
+  // The pinned library constructs its header vector via initializer_list.
+  // Resize before it writes the request. The response reader uses its own
+  // bounded line buffer, so the unused library buffer can stay empty.
   stream->httpRequest().header().resize(HTTP_MAX_LEN);
-  stream->httpRequest().reply().resize(HTTP_MAX_LEN);
+  if (cast) stream->addRequestHeader("transferMode.dlna.org", "Streaming");
 
   setState(RADIO_CONNECTING);
   /*
@@ -1157,23 +1342,43 @@ void runStream(const char *url, bool *stopped) {
    * whether anything shortened it on the way in.
    */
   heap_guard_mark("radio: opening the stream");
-  LOGF("[radio] opening (%u chars): %s\n", (unsigned)strlen(url), url);
+  char host[RADIO_NAME_MAX];
+  hostFromUrl(url, host, sizeof(host));
+  LOGF("[radio] opening media on %s (%u URI bytes)\n", host, (unsigned)strlen(url));
   const uint32_t startedAt = millis();
-  const bool opened = stream->begin(url, "audio/mpeg");
-
-  const uint32_t spent = millis() - startedAt;
-  const uint32_t remaining = spent >= CONNECT_TIMEOUT_MS ? 0 : CONNECT_TIMEOUT_MS - spent;
-  if (!opened || !stream->waitForData((int)remaining)) {
-    stream->end();
-    delete stream;
-    delete tls;
-    setState(RADIO_ERROR, opened ? "The station accepted the connection but "
-                                   "sent nothing"
-                                 : "Could not reach the station");
+  const bool opened = stream->begin(url, "audio/mpeg, audio/aac, */*;q=0.1");
+  while (opened && !request.changed && stream->available() == 0 &&
+         !stream->peerClosed() && !stream->bodyComplete() && !stream->framingError() &&
+         (uint32_t)(millis() - startedAt) < CONNECT_TIMEOUT_MS) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  if (request.changed) return;
+  if (!opened || stream->available() <= 0) {
+    const int code = stream->httpCode();
+    if (!opened && code >= 300) {
+      char why[RADIO_TEXT_MAX];
+      snprintf(why, sizeof(why), "Media server returned HTTP %d", code);
+      *terminal = cast && code >= 400 && code < 500 && code != 408 && code != 429;
+      setState(RADIO_ERROR, why);
+    } else {
+      setState(RADIO_ERROR, opened ? "The media server sent no audio" :
+                                     "Could not open the media URL");
+    }
     return;
   }
 
+  stream->httpRequest().setTimeout(250);
   const char *contentType = stream->getReplyHeader("content-type");
+  const char *query = strpbrk(url, "?#");
+  size_t pathLength = query ? (size_t)(query - url) : strlen(url);
+  if (containsCI(contentType, "mp4") || containsCI(contentType, "m4a") ||
+      containsCI(contentType, "flac") || containsCI(contentType, "wav") ||
+      containsCI(contentType, "opus") ||
+      (pathLength >= 4 && strncasecmp(url + pathLength - 4, ".m4a", 4) == 0)) {
+    *terminal = cast;
+    setState(RADIO_ERROR, "Unsupported media format: use MP3 or ADTS AAC");
+    return;
+  }
   const char *bitrateText = stream->getReplyHeader("icy-br");
 
   statusLock();
@@ -1218,14 +1423,20 @@ void runStream(const char *url, bool *stopped) {
    * internal heap nothing, so it asks for RING_BYTES_MIN as the floor exactly
    * as before and board_buffer_budget() hands it the PSRAM-sized one.
    */
+  // The renderer no longer holds six working buffers across a control pass.
+  // Keep a separate floor for its WROOM workload, above the measured lwIP
+  // failure below 11 kB and with room for the dashboard and a SOAP body.
+  const uint32_t workingReserve = cast && !arenaElsewhere ? 18 * 1024 : STREAM_WORKING_RESERVE;
   size_t ringWant = RING_BYTES_MIN;
   if (!arenaElsewhere) {
     const uint32_t reserve =
-        (aac ? DECODER_RESERVE_AAC : DECODER_RESERVE_MP3) + STREAM_WORKING_RESERVE;
+        (aac ? DECODER_RESERVE_AAC : DECODER_RESERVE_MP3) + workingReserve;
     const uint32_t fixed = (uint32_t)(READ_CHUNK + DECODE_CHUNK);
     const uint32_t freeNow = usableFree();
     const uint32_t spare = freeNow > reserve + fixed ? freeNow - reserve - fixed : 0;
-    ringWant = spare > RING_BYTES_MIN ? RING_BYTES_MIN : (size_t)spare;
+    const uint32_t largest = usableLargest();
+    const uint32_t contiguous = largest > fixed + 1024 ? largest - fixed - 1024 : 0;
+    ringWant = min(RING_BYTES_MIN, (size_t)min(spare, contiguous));
     if (ringWant < RING_BYTES_FLOOR) ringWant = RING_BYTES_FLOOR;
     LOGF("[radio] ring %u kB: %u B usable, keeping %u back for the %s decoder "
          "and what has to run beside it\n",
@@ -1234,9 +1445,6 @@ void runStream(const char *url, bool *stopped) {
   }
 
   if (!arenaAcquire(ringWant)) {
-    stream->end();
-    delete stream;
-    delete tls;
     setState(RADIO_ERROR, "Not enough memory left for the stream buffer");
     return;
   }
@@ -1252,6 +1460,7 @@ void runStream(const char *url, bool *stopped) {
   const uint32_t freeBeforeCodec = usableFree();
   uint32_t decoderCost = 0;
   const bool fits = decoderMemoryFits(aac, &decoderCost);
+  if (request.changed) { arenaRelease(); return; }
 
   /*
    * Fitting is necessary and it is not sufficient.
@@ -1271,14 +1480,11 @@ void runStream(const char *url, bool *stopped) {
    * how much of it there has to be.
    */
   const bool roomAfter =
-      freeBeforeCodec >= decoderCost + STREAM_WORKING_RESERVE;
+      freeBeforeCodec >= decoderCost + workingReserve;
 
   if (!fits || !roomAfter) {
     const uint32_t blockNow = usableLargest();
     arenaRelease();
-    stream->end();
-    delete stream;
-    delete tls;
     char why[RADIO_TEXT_MAX];
     if (!fits) {
       snprintf(why, sizeof(why),
@@ -1296,7 +1502,7 @@ void runStream(const char *url, bool *stopped) {
          "it costs %u B and %u B has to survive it. Nothing was handed to "
          "libhelix, so the board is still answering.\n",
          aac ? "AAC" : "MP3", (unsigned)freeBeforeCodec, (unsigned)blockNow,
-         (unsigned)decoderCost, (unsigned)STREAM_WORKING_RESERVE);
+         (unsigned)decoderCost, (unsigned)workingReserve);
     return;
   }
 
@@ -1312,9 +1518,6 @@ void runStream(const char *url, bool *stopped) {
   if (!decoder) {
     delete codec;
     arenaRelease();
-    stream->end();
-    delete stream;
-    delete tls;
     setState(RADIO_ERROR, "Not enough memory left to start the decoder");
     return;
   }
@@ -1325,7 +1528,7 @@ void runStream(const char *url, bool *stopped) {
   // The driver's active flag is the authoritative result after allocation.
   if (!static_cast<bool>(*codec)) {
     decoder->end(); delete decoder; delete codec;
-    arenaRelease(); stream->end(); delete stream; delete tls;
+    arenaRelease();
     setState(RADIO_ERROR, "Decoder allocation failed; memory was safely released");
     return;
   }
@@ -1334,7 +1537,11 @@ void runStream(const char *url, bool *stopped) {
        aac ? "AAC" : "MP3", (unsigned)decoderCost, (unsigned)usableFree(),
        (unsigned)usableLargest());
 
-  time_shift_begin(!aac && stream->contentLength() <= 0, status.bitrate);
+  const int contentLength = stream->contentLength();
+  const bool chunked = stream->httpRequest().reply().isChunked();
+  const bool live = !cast || bitrateText ||
+                    stream->getReplyHeader("icy-metaint");
+  time_shift_begin(live && !aac && contentLength <= 0, status.bitrate);
   id3 = Id3Skip{};
   ringClear();
   setState(RADIO_BUFFERING);
@@ -1342,6 +1549,8 @@ void runStream(const char *url, bool *stopped) {
 
   const size_t prebuffer = prebufferBytes();
   bool decoding = false;
+  bool played = false;
+  uint32_t decodeStartedAt = 0;
   bool finished = false;  ///< the media ended, as opposed to the connection
   uint32_t lastByteAt = millis();
   uint32_t lastPercentAt = 0;
@@ -1364,20 +1573,16 @@ void runStream(const char *url, bool *stopped) {
     }
     // Fill.
     const size_t space = ringBytes - ringUsed;
-    /*
-     * Two checks, because they answer different questions for a chunked reply:
-     * the library's available() is what is left of the current chunk, not what
-     * the socket holds. Reading on the first alone finds an empty socket, and
-     * the library logs an error line for every such poll -- dozens a second,
-     * which at 115200 baud is enough to stall the decoder sharing this task.
-     */
-    if (space >= 512 && stream->available() > 0 &&
-        stream->httpRequest().client().available() > 0) {
-      const size_t want = min(space, READ_CHUNK);
+    // The streaming reader reports only payload currently ready on the socket.
+    const int available = stream->available();
+    if (space && available > 0) {
+      const size_t want = min(min(space, READ_CHUNK), (size_t)available);
+      const size_t before = stream->totalRead();
       const size_t got = stream->readBytes(chunk, want);
+      // An ICY read can consume a metadata block without returning audio.
+      if (stream->totalRead() != before) lastByteAt = millis();
       if (got > 0) {
         ringWriteAudio(chunk, got);
-        lastByteAt = millis();
         statusLock();
         status.bytes += got;
         statusUnlock();
@@ -1402,17 +1607,26 @@ void runStream(const char *url, bool *stopped) {
      * idle, which is what tells a controller to send the next track. A live
      * stream has no Content-Length and none of this applies to it.
      */
-    const int contentLength = stream->contentLength();
-    const bool eof = contentLength > 0 &&
-                     (long)stream->totalRead() >= (long)contentLength;
+    const bool closed = available <= 0 && stream->peerClosed();
+    const bool eof = contentLength > 0 ?
+        stream->totalRead() >= (size_t)contentLength :
+        !live && ((closed && !chunked) || stream->bodyComplete());
     if (eof && buffered == 0) {
-      LOGF("[radio] end of the media after %u bytes\n", (unsigned)contentLength);
+      if (!played) {
+        *terminal = cast;
+        setState(RADIO_ERROR, "The requested media produced no audio");
+        break;
+      }
+      LOGF("[radio] end of media after %u bytes\n", (unsigned)stream->totalRead());
       finished = true;
       break;
     }
-
-    if (!*stream) {
-      setState(RADIO_ERROR, "The station closed the connection");
+    if (stream->framingError()) {
+      setState(RADIO_ERROR, "Invalid HTTP chunk framing from the media server");
+      break;
+    }
+    if (!eof && (closed || stream->bodyComplete())) {
+      setState(RADIO_ERROR, "The media server closed the connection");
       break;
     }
     // Not while the tail of a finished file is still playing out of the ring:
@@ -1442,14 +1656,8 @@ void runStream(const char *url, bool *stopped) {
         continue;
       }
       decoding = true;
-      setState(RADIO_PLAYING);
-      // Audio is reaching the DAC, so whatever this boot was going to do to
-      // itself, it did not. Safe to arm autostart again for the next one.
-      if (prefs.isKey(AUTOSTART_TRY_KEY)) prefs.remove(AUTOSTART_TRY_KEY);
-      statusLock();
-      status.playingSince = millis();
-      statusUnlock();
-      voice_say(VOICE_RADIO_PLAYING, VOICE_CAT_RADIO);
+      output.clearEmission();
+      decodeStartedAt = millis();
     }
 
     if (buffered == 0) {
@@ -1478,6 +1686,22 @@ void runStream(const char *url, bool *stopped) {
      */
     const uint32_t wroteAt = millis();
     decoder->write(feed, take);
+    if (decodeStartedAt && output.hasEmitted()) {
+      decodeStartedAt = 0;
+      setState(RADIO_PLAYING);
+      if (!played) {
+        played = true;
+        statusLock();
+        status.playingSince = millis();
+        statusUnlock();
+        if (prefs.isKey(AUTOSTART_TRY_KEY)) prefs.remove(AUTOSTART_TRY_KEY);
+        voice_say(VOICE_RADIO_PLAYING, VOICE_CAT_RADIO);
+      }
+    } else if (decodeStartedAt && (uint32_t)(millis() - decodeStartedAt) > STALL_TIMEOUT_MS) {
+      *terminal = cast;
+      setState(RADIO_ERROR, "The decoder received data but produced no audio");
+      break;
+    }
     if ((uint32_t)(millis() - wroteAt) < 2) vTaskDelay(1);
   }
 
@@ -1495,9 +1719,6 @@ void runStream(const char *url, bool *stopped) {
   decoder->end();
   delete decoder;
   delete codec;
-  stream->end();
-  delete stream;
-  delete tls;
   // Everything this stream held goes back before the next attempt, so a station
   // that is retrying on a backoff is not sitting on 22 kB while it waits.
   arenaRelease();
@@ -1507,8 +1728,10 @@ void runStream(const char *url, bool *stopped) {
    * task from opening the same URL again on its next pass; it is left alone if
    * a new request has landed in the meantime, because that one wins.
    */
+  statusLock();
   if (finished && !request.changed) request.play = false;
   *stopped = finished || (request.changed && !request.play);
+  statusUnlock();
 }
 
 void radioTask(void *) {
@@ -1516,11 +1739,15 @@ void radioTask(void *) {
   // The task's own copy of what it was last asked to play. Sized for the
   // pushed case, because that is what arrives in request.url.
   char url[RADIO_PLAY_URL_MAX] = {0};
+  char primaryUrl[RADIO_PLAY_URL_MAX] = {0};
+  bool cast = false;
 
   for (;;) {
     if (updatePaused.load()) {
+      statusLock();
       request.play = false;
       request.changed = false;
+      statusUnlock();
       setState(RADIO_IDLE);
       updateQuiescent.store(true);
       vTaskDelay(pdMS_TO_TICKS(100));
@@ -1529,19 +1756,24 @@ void radioTask(void *) {
 
     // Pick up whatever was last asked for.
     if (request.changed) {
-      request.changed = false;
       statusLock();
-      status.station = request.station;
-      copyString(status.url, sizeof(status.url), request.url);
-      copyString(status.name, sizeof(status.name), request.name);
-      status.title[0] = 0;
-      status.genre[0] = 0;
-      status.reconnects = 0;
-      status.bufferPercent = 0;
+      request.changed = false;
+      if (request.play) {
+        status.station = request.station;
+        cast = request.cast;
+        copyString(status.url, sizeof(status.url), request.url);
+        copyString(status.name, sizeof(status.name), request.name);
+        copyString(url, sizeof(url), request.url);
+        copyString(primaryUrl, sizeof(primaryUrl), url);
+        status.title[0] = 0;
+        status.genre[0] = 0;
+        status.reconnects = 0;
+        status.bufferPercent = 0;
+      }
+      const int station = status.station;
       statusUnlock();
-      copyString(url, sizeof(url), request.url);
       backoff = RECONNECT_MIN_MS;
-      product_event("station-primary", status.station);
+      if (request.play) product_event("station-primary", station);
       if (!request.play) setState(RADIO_IDLE);
     }
 
@@ -1558,7 +1790,14 @@ void radioTask(void *) {
 
     voice_say(VOICE_RADIO_CONNECTING, VOICE_CAT_RADIO);
     bool stopped = false;
-    runStream(url, &stopped);
+    bool terminal = false;
+    runStream(url, cast, &stopped, &terminal);
+    if (terminal) {
+      statusLock();
+      if (!request.changed) request.play = false;
+      statusUnlock();
+      continue;
+    }
 
     if (stopped || !request.play || request.changed) {
       if (!request.changed) setState(RADIO_IDLE);
@@ -1576,11 +1815,14 @@ void radioTask(void *) {
     if (station >= 0 && failures >= 2) {
       char backup[192]; product_station_alternative(station, backup, sizeof(backup));
       if (backup[0]) {
-        copyString(url, sizeof(url), failures % 2 == 0 ? backup : request.url);
+        copyString(url, sizeof(url), failures % 2 == 0 ? backup : primaryUrl);
         product_event(failures % 2 == 0 ? "station-alternative" : "station-primary", station);
       }
     }
-    setState(RADIO_RECONNECTING);
+    // Keep the last failure visible in the dashboard while backing off.
+    statusLock();
+    if (!request.changed) status.state = RADIO_RECONNECTING;
+    statusUnlock();
 
     const uint32_t waitUntil = millis() + backoff;
     while ((int32_t)(waitUntil - millis()) > 0 && !request.changed) {
@@ -1613,25 +1855,43 @@ bool ensureTask() {
   if (ok != pdPASS) {
     task = nullptr;
     LOGLN("[radio] not enough memory to start the decoder task");
-    statusLock();
     copyString(status.error, sizeof(status.error),
                "Not enough memory to start the decoder");
     status.state = RADIO_ERROR;
-    statusUnlock();
     return false;
   }
   return true;
 }
 
-/// Hands the task a new destination. Safe from any task.
-void requestPlay(bool play, int8_t station, const char *url, const char *name) {
-  if (play && (updatePaused.load() || management_update_busy())) return;
-  if (play && !ensureTask()) return;
+/// Publish the whole request before the decoder task can consume it.
+bool requestPlay(bool play, int8_t station, const char *url, const char *name,
+                 bool cast = false) {
+  statusLock();
+  if (play && (updatePaused.load() || management_update_busy() || !ensureTask())) {
+    statusUnlock();
+    return false;
+  }
+  if (!play && cast && !request.cast) {
+    statusUnlock();
+    return false;
+  }
+  if (play && df_player_running() && !df_player_pause()) {
+    statusUnlock();
+    return false;
+  }
   request.play = play;
-  request.station = station;
-  copyString(request.url, sizeof(request.url), url);
-  copyString(request.name, sizeof(request.name), name);
+  if (play) {
+    request.station = station;
+    request.cast = cast;
+    copyString(request.url, sizeof(request.url), url);
+    copyString(request.name, sizeof(request.name), name);
+    status.state = RADIO_CONNECTING;
+    status.stateSince = millis();
+    status.error[0] = '\0';
+  }
   request.changed = true;
+  statusUnlock();
+  return true;
 }
 
 }  // namespace
@@ -1644,7 +1904,7 @@ bool net_radio_begin(void *out) {
   lock = xSemaphoreCreateMutex();
   if (!lock) return false;
 
-  stations = (RadioStation *)calloc(RADIO_MAX_STATIONS, sizeof(RadioStation));
+  stations = (RadioStation *)board_alloc(RADIO_MAX_STATIONS * sizeof(RadioStation), true);
   if (!stations) {
     LOGLN("[radio] no room for the station list; internet radio is off "
                    "this boot");
@@ -1652,6 +1912,7 @@ bool net_radio_begin(void *out) {
     lock = nullptr;
     return false;
   }
+  memset(stations, 0, RADIO_MAX_STATIONS * sizeof(RadioStation));
   ringClear();
 
   memset(&status, 0, sizeof(status));
@@ -1723,9 +1984,25 @@ bool net_radio_update_ready() { return updateQuiescent.load(); }
 
 bool net_radio_running() { return running; }
 
+RadioState net_radio_cast_state(const char *uri) {
+  statusLock();
+  const bool selected = request.cast && (!uri || strcmp(uri, request.url) == 0);
+  const RadioState state = selected && (request.play || status.state == RADIO_ERROR)
+      ? status.state : RADIO_IDLE;
+  statusUnlock();
+  return state;
+}
+
+static RadioState net_radio_state() {
+  statusLock();
+  const RadioState state = status.state;
+  statusUnlock();
+  return state;
+}
+
 bool net_radio_active() {
   if (!running) return false;
-  const RadioState state = status.state;
+  const RadioState state = net_radio_state();
   return state == RADIO_PLAYING || state == RADIO_BUFFERING;
 }
 
@@ -1771,6 +2048,9 @@ void net_radio_loop() {
    */
   static bool autostartDone;
   static uint32_t onlineSince;
+  // A controller or dashboard may already have selected the first stream
+  // while Wi-Fi was settling. That request wins over the boot preset.
+  if (request.play) autostartDone = true;
   if (!autostartDone && autostart && stationCount > 0 && !management_update_busy()) {
     if (WiFi.status() != WL_CONNECTED) {
       onlineSince = 0;
@@ -1797,8 +2077,18 @@ void net_radio_loop() {
   static RadioState lastState = RADIO_IDLE;
   static bool lastPaused;
   static uint32_t lastTitleHash;
+  static bool wasOwner;
 
   const bool live = s.state == RADIO_PLAYING || s.state == RADIO_BUFFERING;
+  const bool ownsDac = request.play || live;
+  if (ownsDac && !wasOwner) ps_set_source(PS_SRC_RADIO);
+  if (wasOwner && !ownsDac && df_player_running()) ps_set_source(PS_SRC_DFPLAYER);
+  wasOwner = ownsDac;
+  if (!ownsDac && df_player_running()) {
+    lastState = RADIO_IDLE;
+    lastTitleHash = 0;
+    return;
+  }
   const bool paused = time_shift_paused();
   if (s.state != lastState || paused != lastPaused) {
     lastState = s.state;
@@ -1826,24 +2116,10 @@ void net_radio_loop() {
 
 bool net_radio_play_station(uint8_t index) {
   if (!running || index >= stationCount || management_update_busy()) return false;
-  // Two sources on one jack. The module keeps playing otherwise, and the two
-  // sum in the passive network at the output.
-  if (df_player_running()) df_player_pause();
-  requestPlay(true, (int8_t)index, stations[index].url, stations[index].name);
-  /*
-   * Pressing play does NOT arm autostart.
-   *
-   * It used to, on the reasoning that "what it was doing" is what it should
-   * come back doing. That reasoning is fine and the behaviour was not: one
-   * press quietly turned a setting on that makes every future boot start a
-   * stream, and when that went wrong it went wrong before the dashboard came
-   * up. Resuming at boot is a decision with consequences at boot, so it is a
-   * switch on the Radio page and nothing else sets it.
-   */
-  return true;
+  return requestPlay(true, (int8_t)index, stations[index].url, stations[index].name);
 }
 
-bool net_radio_play_url(const char *url, const char *name) {
+bool net_radio_play_url(const char *url, const char *name, bool cast) {
   if (management_update_busy()) return false;
   if (!running || !urlLooksPlayable(url)) return false;
   /*
@@ -1860,34 +2136,34 @@ bool net_radio_play_url(const char *url, const char *name) {
          (unsigned)strlen(url), (unsigned)(RADIO_PLAY_URL_MAX - 1));
     return false;
   }
-  if (df_player_running()) df_player_pause();
   char fallback[RADIO_NAME_MAX];
   if (!name || !name[0]) {
     hostFromUrl(url, fallback, sizeof(fallback));
     name = fallback;
   }
-  requestPlay(true, -1, url, name);
-  return true;
+  return requestPlay(true, -1, url, name, cast);
 }
 
 void net_radio_stop() {
   if (!running) return;
-  requestPlay(false, status.station, status.url, status.name);
+  requestPlay(false, -1, nullptr, nullptr);
+}
+
+void net_radio_stop_cast() {
+  if (running) requestPlay(false, -1, nullptr, nullptr, true);
 }
 
 bool net_radio_toggle() {
   if (management_update_busy()) return false;
   if (!running) return false;
-  if (net_radio_active() || status.state == RADIO_CONNECTING ||
-      status.state == RADIO_RECONNECTING) {
+  if (net_radio_owns_dac()) {
     net_radio_stop();
     return true;
   }
-  if (status.url[0]) {
-    if (df_player_running()) df_player_pause();
-    requestPlay(true, status.station, status.url, status.name);
-    return true;
-  }
+  RadioStatus previous;
+  net_radio_snapshot(&previous);
+  if (previous.url[0])
+    return requestPlay(true, previous.station, previous.url, previous.name);
   return net_radio_play_station(0);
 }
 

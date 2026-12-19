@@ -1775,7 +1775,10 @@ void ui_start() {
   screen_since = millis();
   // Core 0, priority 1: the Bluetooth controller and the audio path both
   // outrank it, so a slow I2C frame can never delay a sample.
-  xTaskCreatePinnedToCore(ui_task, "ui", 5120, nullptr, 1, nullptr, 0);
+  if (xTaskCreatePinnedToCore(ui_task, "ui", 5120, nullptr, 1, nullptr, 0) != pdPASS) {
+    g_present = false;
+    LOGLN("[ui] no memory for the display task");
+  }
 }
 
 bool ui_present() { return g_present; }
